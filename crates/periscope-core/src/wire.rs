@@ -5,9 +5,13 @@
 
 use anyhow::{Context, bail, ensure};
 
-/// The largest control message either end accepts. Control messages are small;
-/// a bigger length means a broken or hostile peer.
-pub const MAX_MESSAGE_LEN: usize = 64 * 1024;
+/// The largest control message either end accepts. The biggest are clipboard
+/// text and cursor images; a bigger length means a broken or hostile peer.
+pub const MAX_MESSAGE_LEN: usize = 2 * 1024 * 1024;
+
+/// The largest cursor image, in pixels on a side. Windows draws cursors up
+/// to 256 pixels at large sizes and high DPI.
+pub const MAX_CURSOR_SIZE: u16 = 256;
 
 /// A mouse button, as the viewer reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +47,27 @@ pub enum InputEvent {
     },
 }
 
+/// One of the host's screens, as the viewer shows them to choose from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenInfo {
+    /// The OS's name for it, such as `\\.\DISPLAY1`.
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// The host's mouse pointer image, RGBA with straight alpha.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorImage {
+    pub width: u16,
+    pub height: u16,
+    /// The pixel in the image that is the pointer's actual position.
+    pub hot_x: u16,
+    pub hot_y: u16,
+    pub rgba: Vec<u8>,
+}
+
 /// A message on the control stream.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlMessage {
@@ -53,10 +78,11 @@ pub enum ControlMessage {
         name: String,
         pair: bool,
     },
-    /// The host accepted the viewer and is about to send video.
+    /// The host accepted the viewer and is about to send video of
+    /// `screens[current]`.
     Welcome {
-        width: u32,
-        height: u32,
+        screens: Vec<ScreenInfo>,
+        current: u32,
     },
     /// The host's answer to `Hello` when the two must pair first. The viewer
     /// goes on with `Pake`. See [`crate::pairing`].
@@ -72,6 +98,29 @@ pub enum ControlMessage {
     Input(InputEvent),
     /// The viewer lost video and cannot decode until the next keyframe.
     RequestKeyframe,
+    /// The viewer wants to see another of the host's screens.
+    SelectScreen {
+        index: u32,
+    },
+    /// The host now sends video of this screen, starting with frame id
+    /// `first_frame`. Mouse positions are fractions of it from now on.
+    ScreenChanged {
+        index: u32,
+        first_frame: u32,
+    },
+    /// The host's pointer looks like this from now on.
+    CursorShape(CursorImage),
+    /// Where the host's pointer is, as a fraction of the screen being sent.
+    /// `visible` is false when it is hidden or on another screen.
+    CursorPosition {
+        x: f32,
+        y: f32,
+        visible: bool,
+    },
+    /// Text that was copied on the sending side, for the other side's clipboard.
+    Clipboard {
+        text: String,
+    },
 }
 
 impl ControlMessage {
@@ -89,10 +138,16 @@ impl ControlMessage {
                 put_str(&mut out, name);
                 out.push(*pair as u8);
             }
-            ControlMessage::Welcome { width, height } => {
+            ControlMessage::Welcome { screens, current } => {
                 out.push(1);
-                out.extend_from_slice(&width.to_le_bytes());
-                out.extend_from_slice(&height.to_le_bytes());
+                out.extend_from_slice(&(screens.len() as u32).to_le_bytes());
+                for screen in screens {
+                    put_str(&mut out, &screen.name);
+                    out.extend_from_slice(&screen.width.to_le_bytes());
+                    out.extend_from_slice(&screen.height.to_le_bytes());
+                    out.push(screen.primary as u8);
+                }
+                out.extend_from_slice(&current.to_le_bytes());
             }
             ControlMessage::Rejected { reason } => {
                 out.push(2);
@@ -112,6 +167,32 @@ impl ControlMessage {
                 out.push(7);
                 put_bytes(&mut out, bytes);
             }
+            ControlMessage::SelectScreen { index } => {
+                out.push(8);
+                out.extend_from_slice(&index.to_le_bytes());
+            }
+            ControlMessage::ScreenChanged { index, first_frame } => {
+                out.push(9);
+                out.extend_from_slice(&index.to_le_bytes());
+                out.extend_from_slice(&first_frame.to_le_bytes());
+            }
+            ControlMessage::CursorShape(image) => {
+                out.push(10);
+                for value in [image.width, image.height, image.hot_x, image.hot_y] {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+                put_bytes(&mut out, &image.rgba);
+            }
+            ControlMessage::CursorPosition { x, y, visible } => {
+                out.push(11);
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+                out.push(*visible as u8);
+            }
+            ControlMessage::Clipboard { text } => {
+                out.push(12);
+                put_str(&mut out, text);
+            }
         }
         let len = (out.len() - 4) as u32;
         out[..4].copy_from_slice(&len.to_le_bytes());
@@ -127,10 +208,26 @@ impl ControlMessage {
                 name: r.string()?,
                 pair: r.bool()?,
             },
-            1 => ControlMessage::Welcome {
-                width: r.u32()?,
-                height: r.u32()?,
-            },
+            1 => {
+                let count = r.u32()?;
+                // Each screen takes at least 13 bytes, which bounds the count.
+                ensure!(count as usize <= r.0.len() / 13, "too many screens");
+                let mut screens = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    screens.push(ScreenInfo {
+                        name: r.string()?,
+                        width: r.u32()?,
+                        height: r.u32()?,
+                        primary: r.bool()?,
+                    });
+                }
+                let current = r.u32()?;
+                ensure!(
+                    (current as usize) < screens.len(),
+                    "the current screen {current} is not in the list"
+                );
+                ControlMessage::Welcome { screens, current }
+            }
             2 => ControlMessage::Rejected {
                 reason: r.string()?,
             },
@@ -139,6 +236,41 @@ impl ControlMessage {
             5 => ControlMessage::NeedPairing,
             6 => ControlMessage::Pake(r.bytes()?),
             7 => ControlMessage::Proof(r.bytes()?),
+            8 => ControlMessage::SelectScreen { index: r.u32()? },
+            9 => ControlMessage::ScreenChanged {
+                index: r.u32()?,
+                first_frame: r.u32()?,
+            },
+            10 => {
+                let (width, height) = (r.u16()?, r.u16()?);
+                let (hot_x, hot_y) = (r.u16()?, r.u16()?);
+                let rgba = r.bytes()?;
+                ensure!(
+                    width <= MAX_CURSOR_SIZE && height <= MAX_CURSOR_SIZE,
+                    "cursor image of {width}x{height} is too big"
+                );
+                ensure!(
+                    rgba.len() == width as usize * height as usize * 4,
+                    "cursor image has the wrong number of bytes"
+                );
+                ensure!(
+                    hot_x < width.max(1) && hot_y < height.max(1),
+                    "cursor hot spot is outside the image"
+                );
+                ControlMessage::CursorShape(CursorImage {
+                    width,
+                    height,
+                    hot_x,
+                    hot_y,
+                    rgba,
+                })
+            }
+            11 => ControlMessage::CursorPosition {
+                x: r.f32()?,
+                y: r.f32()?,
+                visible: r.bool()?,
+            },
+            12 => ControlMessage::Clipboard { text: r.string()? },
             tag => bail!("unknown control message {tag}"),
         };
         ensure!(
@@ -290,8 +422,41 @@ mod tests {
         round_trip(ControlMessage::Pake(vec![1, 2, 3]));
         round_trip(ControlMessage::Proof(vec![0; 32]));
         round_trip(ControlMessage::Welcome {
-            width: 2560,
-            height: 1440,
+            screens: vec![
+                ScreenInfo {
+                    name: r"\\.\DISPLAY1".into(),
+                    width: 3840,
+                    height: 2160,
+                    primary: true,
+                },
+                ScreenInfo {
+                    name: "side".into(),
+                    width: 1920,
+                    height: 1200,
+                    primary: false,
+                },
+            ],
+            current: 1,
+        });
+        round_trip(ControlMessage::SelectScreen { index: 1 });
+        round_trip(ControlMessage::ScreenChanged {
+            index: 0,
+            first_frame: 1234,
+        });
+        round_trip(ControlMessage::CursorShape(CursorImage {
+            width: 2,
+            height: 1,
+            hot_x: 1,
+            hot_y: 0,
+            rgba: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        }));
+        round_trip(ControlMessage::CursorPosition {
+            x: 0.5,
+            y: 0.75,
+            visible: false,
+        });
+        round_trip(ControlMessage::Clipboard {
+            text: "copied ✂ text".into(),
         });
         round_trip(ControlMessage::Rejected {
             reason: "wrong code".into(),
@@ -317,16 +482,42 @@ mod tests {
 
     #[test]
     fn cut_short_or_padded_messages_are_errors() {
-        let bytes = ControlMessage::Welcome {
-            width: 1,
-            height: 2,
-        }
-        .encode();
+        let bytes = ControlMessage::SelectScreen { index: 7 }.encode();
         assert!(ControlMessage::decode(&bytes[4..bytes.len() - 1]).is_err());
         let mut padded = bytes[4..].to_vec();
         padded.push(0);
         assert!(ControlMessage::decode(&padded).is_err());
         assert!(ControlMessage::decode(&[99]).is_err());
+    }
+
+    #[test]
+    fn welcome_must_name_a_screen_in_its_list() {
+        let bytes = ControlMessage::Welcome {
+            screens: vec![],
+            current: 0,
+        }
+        .encode();
+        assert!(ControlMessage::decode(&bytes[4..]).is_err());
+    }
+
+    #[test]
+    fn cursor_images_must_match_their_size() {
+        let image = CursorImage {
+            width: 2,
+            height: 2,
+            hot_x: 0,
+            hot_y: 0,
+            rgba: vec![0; 15],
+        };
+        let bytes = ControlMessage::CursorShape(image.clone()).encode();
+        assert!(ControlMessage::decode(&bytes[4..]).is_err());
+        let off_image = CursorImage {
+            hot_x: 2,
+            rgba: vec![0; 16],
+            ..image
+        };
+        let bytes = ControlMessage::CursorShape(off_image).encode();
+        assert!(ControlMessage::decode(&bytes[4..]).is_err());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "periscope-host"
 description = "Runs on the machine being controlled: captures and encodes the screen, and applies input."
 version.workspace = true
@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+arboard.workspace = true
 enigo.workspace = true
 mdns-sd.workspace = true
 openh264.workspace = true

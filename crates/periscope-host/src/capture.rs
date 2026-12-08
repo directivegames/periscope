@@ -1,18 +1,20 @@
-//! Captures the primary screen, encodes it and sends it to the viewer.
+//! Captures a screen, encodes it and sends it to the viewer.
 //!
 //! Two ways to get encoded frames, behind [`Source`]:
 //!
 //! - On Windows, `gpu`: the frame stays on the GPU from capture to a
 //!   hardware H.264 encoder. Fast enough for a 4K screen at full size.
-//! - Everywhere, `software`: xcap copies frames to the CPU and OpenH264
-//!   encodes them. The fallback, and what macOS uses for now.
+//! - Everywhere, `software`: the frame is copied to the CPU and OpenH264
+//!   encodes it. The fallback, and what macOS uses for now.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use periscope_core::video::{EncodedFrame, packetize};
+
+use crate::screens::Screen;
 
 /// One encoded frame and what it cost.
 pub struct Encoded {
@@ -28,9 +30,6 @@ pub struct Encoded {
 pub trait Source: Send {
     /// Says which capture and encoder this is, for the log.
     fn describe(&self) -> String;
-
-    /// The screen's size in pixels.
-    fn screen_size(&self) -> (u32, u32);
 
     /// Called when a viewer's video starts and stops.
     fn start(&mut self) -> anyhow::Result<()> {
@@ -48,7 +47,7 @@ pub trait Source: Send {
 /// How the host should capture and encode.
 #[derive(Clone, Copy)]
 pub struct Settings {
-    /// Use xcap and OpenH264 even where the GPU path works.
+    /// Encode with OpenH264 even where the GPU path works.
     pub software: bool,
     /// Shrink the screen to this width before encoding. `None` means the
     /// default: full size on the GPU path, 1920 in software.
@@ -66,12 +65,13 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// Opens the primary monitor, on the GPU path if it works here. On
-    /// macOS this is when the system asks for Screen Recording permission.
-    pub fn open(settings: Settings) -> anyhow::Result<Self> {
+    /// Opens a screen, on the GPU path if it works here. On macOS this is
+    /// when the system asks for Screen Recording permission.
+    pub fn open(settings: Settings, screen: &Screen) -> anyhow::Result<Self> {
+        let name = &screen.info.name;
         #[cfg(windows)]
         if !settings.software {
-            match crate::gpu::GpuSource::open(settings.max_width) {
+            match crate::gpu::GpuSource::open(name, settings.max_width) {
                 Ok(source) => return Ok(Self::with(Box::new(source))),
                 Err(err) => {
                     println!("The GPU path does not work here, so encoding in software: {err:#}")
@@ -79,7 +79,7 @@ impl Capture {
             }
         }
         let max_width = settings.max_width.unwrap_or(SOFTWARE_MAX_WIDTH);
-        let source = crate::software::SoftwareSource::open(max_width)?;
+        let source = crate::software::SoftwareSource::open(name, max_width)?;
         Ok(Self::with(Box::new(source)))
     }
 
@@ -88,21 +88,20 @@ impl Capture {
         Self { source }
     }
 
-    pub fn screen_size(&self) -> (u32, u32) {
-        self.source.screen_size()
-    }
-
     /// Captures, encodes and sends until `stop` is set or the connection
     /// closes. Runs on its own thread: it blocks. An error means the
     /// capture is broken and must be opened again.
+    /// Frame ids come from `ids`, so they keep rising when the viewer
+    /// switches screens and the stream starts again.
     pub fn stream(
         &mut self,
         conn: &quinn::Connection,
         want_keyframe: &AtomicBool,
         stop: &AtomicBool,
+        ids: &AtomicU32,
     ) -> anyhow::Result<()> {
         self.source.start()?;
-        let result = self.stream_started(conn, want_keyframe, stop);
+        let result = self.stream_started(conn, want_keyframe, stop, ids);
         self.source.stop();
         result
     }
@@ -112,8 +111,8 @@ impl Capture {
         conn: &quinn::Connection,
         want_keyframe: &AtomicBool,
         stop: &AtomicBool,
+        ids: &AtomicU32,
     ) -> anyhow::Result<()> {
-        let mut id = 0u32;
         let mut stats = Stats::new();
 
         while !stop.load(Ordering::Relaxed) {
@@ -124,7 +123,7 @@ impl Capture {
                 .next(want_keyframe, Duration::from_millis(100))?;
             for frame in frames {
                 let encoded = EncodedFrame {
-                    id,
+                    id: ids.fetch_add(1, Ordering::Relaxed),
                     keyframe: frame.keyframe,
                     data: frame.data,
                 };
@@ -139,7 +138,6 @@ impl Capture {
                     }
                 }
                 stats.add(frame.took, encoded.data.len(), frame.width, frame.height);
-                id = id.wrapping_add(1);
             }
         }
         Ok(())
@@ -153,15 +151,18 @@ pub fn spawn(
     conn: quinn::Connection,
     want_keyframe: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    ids: Arc<AtomicU32>,
 ) -> std::thread::JoinHandle<Option<Capture>> {
-    std::thread::spawn(move || match capture.stream(&conn, &want_keyframe, &stop) {
-        Ok(()) => Some(capture),
-        Err(err) => {
-            eprintln!("video stopped: {err:#}");
-            conn.close(1u32.into(), format!("video stopped: {err:#}").as_bytes());
-            None
-        }
-    })
+    std::thread::spawn(
+        move || match capture.stream(&conn, &want_keyframe, &stop, &ids) {
+            Ok(()) => Some(capture),
+            Err(err) => {
+                eprintln!("video stopped: {err:#}");
+                conn.close(1u32.into(), format!("video stopped: {err:#}").as_bytes());
+                None
+            }
+        },
+    )
 }
 
 /// Prints frame rate, encode time and bitrate every few seconds.

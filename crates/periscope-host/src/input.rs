@@ -1,41 +1,41 @@
 //! Applies the viewer's mouse and keyboard input on this machine.
 //!
 //! enigo is not `Send` on every platform, so it lives on its own thread and
-//! takes events from a channel.
+//! takes events from a channel. Mouse positions are fractions of the screen
+//! being sent, which can change during a session, so the thread reads it
+//! from `screen` for every move.
 
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
+#[cfg(not(windows))]
+use enigo::Coordinate;
+use enigo::{Axis, Button, Direction, Enigo, Keyboard, Mouse, Settings};
 use periscope_core::keys;
 use periscope_core::wire::{InputEvent, MouseButton};
 
+use crate::screens::Rect;
+
 /// Starts the input thread. Dropping the sender stops it.
-pub fn spawn() -> mpsc::Sender<InputEvent> {
+pub fn spawn(screen: Arc<Mutex<Rect>>) -> mpsc::Sender<InputEvent> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        if let Err(err) = run(rx) {
+        if let Err(err) = run(rx, &screen) {
             eprintln!("input stopped: {err:#}");
         }
     });
     tx
 }
 
-fn run(rx: mpsc::Receiver<InputEvent>) -> anyhow::Result<()> {
+fn run(rx: mpsc::Receiver<InputEvent>, screen: &Mutex<Rect>) -> anyhow::Result<()> {
     let mut enigo = Enigo::new(&Settings::default())
         .map_err(|err| anyhow::anyhow!("could not start input injection: {err}"))?;
-    // The size of the main display in the coordinates enigo moves the mouse in:
-    // physical pixels on Windows, points on macOS.
-    let (width, height) = enigo
-        .main_display()
-        .map_err(|err| anyhow::anyhow!("could not get the display size: {err}"))?;
     let mut scroll = (0.0f32, 0.0f32);
 
     for event in rx {
         let result = match event {
             InputEvent::MouseMove { x, y } => {
-                let x = (x.clamp(0.0, 1.0) * (width - 1) as f32).round() as i32;
-                let y = (y.clamp(0.0, 1.0) * (height - 1) as f32).round() as i32;
-                enigo.move_mouse(x, y, Coordinate::Abs)
+                let (x, y) = screen.lock().unwrap().point(x, y);
+                move_mouse(&mut enigo, x, y)
             }
             InputEvent::MouseButton { button, pressed } => enigo.button(
                 match button {
@@ -80,6 +80,59 @@ fn direction(pressed: bool) -> Direction {
     } else {
         Direction::Release
     }
+}
+
+/// Moves the pointer to a point on the desktop. enigo's absolute moves on
+/// Windows reach only the primary screen, so Windows uses `SendInput` with
+/// coordinates across the whole desktop.
+#[cfg(windows)]
+fn move_mouse(_enigo: &mut Enigo, x: i32, y: i32) -> enigo::InputResult<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    let (left, top, width, height) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    // Absolute moves go from 0 to 65535 across the whole desktop.
+    let scale = |v: i32, start: i32, len: i32| {
+        ((v - start) as i64 * 65535 / (len - 1).max(1) as i64) as i32
+    };
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: scale(x, left, width),
+                dy: scale(y, top, height),
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+    if sent == 1 {
+        Ok(())
+    } else {
+        Err(enigo::InputError::Simulate("the mouse move was blocked"))
+    }
+}
+
+/// On macOS enigo's absolute moves take global coordinates, which reach
+/// every screen.
+#[cfg(not(windows))]
+fn move_mouse(enigo: &mut Enigo, x: i32, y: i32) -> enigo::InputResult<()> {
+    enigo.move_mouse(x, y, Coordinate::Abs)
 }
 
 #[cfg(windows)]

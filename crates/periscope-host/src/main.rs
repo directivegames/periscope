@@ -2,20 +2,24 @@
 //!
 //! It announces itself over mDNS and waits for a viewer on QUIC. A viewer it
 //! has not paired with must pair using the code the host prints; after that
-//! the viewer's certificate is enough. Then the host streams the primary
-//! screen as H.264 datagrams and applies the input the viewer sends back.
-//! One viewer at a time.
+//! the viewer's certificate is enough. Then the host streams a screen as
+//! H.264 datagrams, tells the viewer where its pointer is, shares clipboard
+//! text, and applies the input the viewer sends back. One viewer at a time.
 
 mod capture;
+mod clipboard;
+mod cursor;
 mod encode;
 #[cfg(windows)]
 mod gpu;
 mod input;
+mod screens;
 mod software;
 
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
 use periscope_core::identity::{self, Fingerprint, Identity};
@@ -34,6 +38,7 @@ const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12
 struct Options {
     port: u16,
     view_only: bool,
+    clipboard: bool,
     video: capture::Settings,
     forget_viewers: bool,
 }
@@ -51,6 +56,7 @@ fn parse_args() -> anyhow::Result<Options> {
     let mut options = Options {
         port: DEFAULT_PORT,
         view_only: false,
+        clipboard: true,
         video: capture::Settings {
             software: false,
             max_width: None,
@@ -66,6 +72,7 @@ fn parse_args() -> anyhow::Result<Options> {
             }
             "--view-only" => options.view_only = true,
             "--software" => options.video.software = true,
+            "--no-clipboard" => options.clipboard = false,
             "--forget-viewers" => options.forget_viewers = true,
             "--max-width" => {
                 let width = args.next().context("--max-width needs a number")?;
@@ -77,7 +84,7 @@ fn parse_args() -> anyhow::Result<Options> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: periscope-host [--port PORT] [--view-only] [--max-width PIXELS] [--software] [--forget-viewers]"
+                    "Usage: periscope-host [--port PORT] [--view-only] [--max-width PIXELS] [--software] [--no-clipboard] [--forget-viewers]"
                 );
                 println!();
                 println!("--view-only       ignore mouse and keyboard input from the viewer");
@@ -86,6 +93,7 @@ fn parse_args() -> anyhow::Result<Options> {
                 );
                 println!("                  (default: full size on the GPU, 1920 in software)");
                 println!("--software        capture and encode on the CPU, even if the GPU can");
+                println!("--no-clipboard    do not share clipboard text with the viewer");
                 println!("--forget-viewers  unpair every viewer, then quit");
                 std::process::exit(0);
             }
@@ -104,6 +112,7 @@ async fn main() {
 }
 
 async fn run() -> anyhow::Result<()> {
+    screens::set_dpi_aware();
     let options = parse_args()?;
     let dir = identity::data_dir()?;
     let mut trusted = TrustStore::load(&dir.join("trusted-viewers.txt"))?;
@@ -127,7 +136,31 @@ async fn run() -> anyhow::Result<()> {
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, options.port)),
     )
     .with_context(|| format!("could not listen on UDP port {}", options.port))?;
-    let mut capture = Some(capture::Capture::open(options.video)?);
+    // Open the primary screen now, so a broken capture shows at once and
+    // the log says which encoder is used.
+    let screens = screens::list()?;
+    for screen in &screens {
+        let r = screen.rect;
+        println!(
+            "Screen {}: {}x{} at {},{}{}",
+            screen.info.name,
+            r.width,
+            r.height,
+            r.x,
+            r.y,
+            if screen.info.primary {
+                " (primary)"
+            } else {
+                ""
+            }
+        );
+    }
+    let primary = screens[0].clone();
+    let mut captures = HashMap::new();
+    captures.insert(
+        primary.info.name.clone(),
+        capture::Capture::open(options.video, &primary)?,
+    );
     let _mdns = announce(options.port, host.fingerprint)?;
 
     println!(
@@ -150,7 +183,7 @@ async fn run() -> anyhow::Result<()> {
     }
     println!("Pairing code for new viewers: {}", host.code);
     if options.view_only {
-        println!("View only: input from the viewer is ignored.");
+        println!("View only: input and clipboard text from the viewer are ignored.");
     }
 
     while let Some(incoming) = endpoint.accept().await {
@@ -163,7 +196,7 @@ async fn run() -> anyhow::Result<()> {
             }
         };
         println!("{peer}: connected");
-        match serve(conn, &mut host, &options, &mut capture).await {
+        match serve(conn, &mut host, &options, &mut captures).await {
             Ok(()) => println!("{peer}: disconnected"),
             Err(err) => println!("{peer}: disconnected: {err:#}"),
         }
@@ -297,12 +330,13 @@ fn hostname() -> String {
         .unwrap_or_else(|| "periscope-host".to_string())
 }
 
-/// Runs one viewer's session until it disconnects.
+/// Runs one viewer's session until it disconnects. Captures are kept in
+/// `captures` by screen name between sessions; see [`capture::Capture`].
 async fn serve(
     conn: quinn::Connection,
     host: &mut Host,
     options: &Options,
-    capture: &mut Option<capture::Capture>,
+    captures: &mut HashMap<String, capture::Capture>,
 ) -> anyhow::Result<()> {
     // The host serves one viewer at a time, so a viewer that stops
     // answering must not hold it for long. Pairing waits for a person to
@@ -316,19 +350,44 @@ async fn serve(
             }
         };
 
-    // A broken capture (the display changed, say) is opened again.
-    let open = match capture.take() {
-        Some(open) => open,
-        None => capture::Capture::open(options.video)?,
+    // Screens may have come or gone since the last viewer.
+    let screens = screens::list()?;
+    let mut current = 0;
+    let welcome = ControlMessage::Welcome {
+        screens: screens.iter().map(|s| s.info.clone()).collect(),
+        current: current as u32,
     };
-    let (width, height) = open.screen_size();
-    send.write_all(&ControlMessage::Welcome { width, height }.encode())
-        .await?;
+    send.write_all(&welcome.encode()).await?;
 
-    let want_keyframe = Arc::new(AtomicBool::new(false));
-    let stop = Arc::new(AtomicBool::new(false));
-    let video = capture::spawn(open, conn.clone(), want_keyframe.clone(), stop.clone());
-    let input = (!options.view_only).then(input::spawn);
+    // Everything the host sends from now on goes through one writer.
+    let (out, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<ControlMessage>();
+    let writer = tokio::spawn(async move {
+        while let Some(message) = out_rx.recv().await {
+            if send.write_all(&message.encode()).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let rect = Arc::new(Mutex::new(screens[current].rect));
+    let ids = Arc::new(AtomicU32::new(0));
+    // `None` only if starting another screen failed, which ends the session.
+    let mut video = Some(Video::start(
+        captures,
+        options,
+        &screens[current],
+        &conn,
+        &ids,
+    )?);
+    let input = (!options.view_only).then(|| input::spawn(rect.clone()));
+    let stop_cursor = Arc::new(AtomicBool::new(false));
+    let cursor = cursor::spawn(rect.clone(), out.clone(), stop_cursor.clone());
+    let clipboard = options.clipboard.then(|| {
+        let out = out.clone();
+        clipboard::spawn(move |text| {
+            let _ = out.send(ControlMessage::Clipboard { text });
+        })
+    });
 
     let result = loop {
         match read_message(&mut recv).await {
@@ -337,22 +396,109 @@ async fn serve(
                     let _ = input.send(event);
                 }
             }
-            Ok(ControlMessage::RequestKeyframe) => want_keyframe.store(true, Ordering::Relaxed),
+            Ok(ControlMessage::RequestKeyframe) => {
+                if let Some(video) = &video {
+                    video.want_keyframe.store(true, Ordering::Relaxed);
+                }
+            }
+            Ok(ControlMessage::SelectScreen { index }) => {
+                let index = index as usize;
+                if index >= screens.len() || index == current {
+                    continue;
+                }
+                if let Some(video) = video.take() {
+                    video.finish(captures).await;
+                }
+                // Before the new screen's video and pointer positions, so
+                // the viewer can tell old frames from new ones.
+                let _ = out.send(ControlMessage::ScreenChanged {
+                    index: index as u32,
+                    first_frame: ids.load(Ordering::Relaxed),
+                });
+                current = index;
+                *rect.lock().unwrap() = screens[index].rect;
+                match Video::start(captures, options, &screens[index], &conn, &ids) {
+                    Ok(started) => video = Some(started),
+                    Err(err) => break Err(err),
+                }
+                println!("Showing screen {}", screens[index].info.name);
+            }
+            Ok(ControlMessage::Clipboard { text }) => {
+                if !options.view_only
+                    && let Some(clipboard) = &clipboard
+                {
+                    let _ = clipboard.send(text);
+                }
+            }
             Ok(other) => break Err(anyhow::anyhow!("unexpected message {other:?}")),
             Err(err) => break Err(err),
         }
     };
 
-    stop.store(true, Ordering::Relaxed);
-    *capture = tokio::task::spawn_blocking(move || video.join())
-        .await?
-        .unwrap_or_else(|_| {
-            eprintln!("video thread panicked");
-            None
-        });
+    if let Some(video) = video {
+        video.finish(captures).await;
+    }
+    stop_cursor.store(true, Ordering::Relaxed);
+    drop(clipboard);
+    let _ = tokio::task::spawn_blocking(move || cursor.join()).await;
+    writer.abort();
     match result {
         Err(err) if is_closed(&err) => Ok(()),
         other => other,
+    }
+}
+
+/// A screen being streamed on its own thread.
+struct Video {
+    name: String,
+    want_keyframe: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<Option<capture::Capture>>,
+}
+
+impl Video {
+    /// Starts streaming `screen`, with a capture from `captures` or a new one.
+    fn start(
+        captures: &mut HashMap<String, capture::Capture>,
+        options: &Options,
+        screen: &screens::Screen,
+        conn: &quinn::Connection,
+        ids: &Arc<AtomicU32>,
+    ) -> anyhow::Result<Self> {
+        let name = screen.info.name.clone();
+        let capture = match captures.remove(&name) {
+            Some(capture) => capture,
+            None => capture::Capture::open(options.video, screen)?,
+        };
+        // A new viewer, or a viewer on a new screen, starts from a keyframe.
+        let want_keyframe = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = capture::spawn(
+            capture,
+            conn.clone(),
+            want_keyframe.clone(),
+            stop.clone(),
+            ids.clone(),
+        );
+        Ok(Self {
+            name,
+            want_keyframe,
+            stop,
+            thread,
+        })
+    }
+
+    /// Stops streaming and keeps the capture for next time, unless it broke.
+    async fn finish(self, captures: &mut HashMap<String, capture::Capture>) {
+        self.stop.store(true, Ordering::Relaxed);
+        let thread = self.thread;
+        match tokio::task::spawn_blocking(move || thread.join()).await {
+            Ok(Ok(Some(capture))) => {
+                captures.insert(self.name, capture);
+            }
+            Ok(Ok(None)) => {}
+            _ => eprintln!("video thread panicked"),
+        }
     }
 }
 

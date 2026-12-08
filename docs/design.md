@@ -15,21 +15,23 @@ viewer: input --------> QUIC control stream ----------> host: inject input
 
 | Part | Windows | macOS | Crates |
 |---|---|---|---|
-| Capture | DXGI Desktop Duplication, through `windows` | ScreenCaptureKit (macOS 12.3+), through `xcap` | On Windows the host duplicates the screen itself, to keep frames on the GPU. `xcap` is the software path. |
+| Capture | DXGI Desktop Duplication, through `windows` | ScreenCaptureKit (macOS 12.3+), through `xcap` | On Windows the host duplicates the screen itself, on both paths: the GPU path keeps the frame on the GPU, the software path reads it back to memory. |
 | Encode | Media Foundation hardware encoders (NVENC, Quick Sync, AMF), fed by the D3D11 video processor | VideoToolbox, low-latency mode (not done yet) | `windows` (`IMFTransform`); `openh264` everywhere else |
 | Transport | | | `quinn`: datagrams for video, a reliable stream for control |
 | Discovery | | | `mdns-sd`, service `_periscope._udp.local.` |
-| Input | `SendInput` | `CGEvent` | `enigo`, or the OS APIs directly |
-| Clipboard | | | `arboard` |
+| Input | `SendInput` | `CGEvent` | `enigo`; on Windows, mouse moves use `SendInput` directly, because enigo's absolute moves reach only the main screen |
+| Pointer | `GetCursorInfo`, `GetIconInfo` | not done yet | `windows`; the viewer draws it |
+| Clipboard | | | `arboard`, polled; on Windows, read only when `GetClipboardSequenceNumber` changes |
 | Decode | Media Foundation's H.264 decoder with DXVA | VideoToolbox (not done yet) | `windows`; `openh264` everywhere else |
 | Viewer window | | | `winit` + `wgpu`; NV12 to colour in the shader |
 | Pairing | | | QUIC TLS with a self-signed certificate per machine on both sides, a six-digit code through SPAKE2 (`spake2`), then both fingerprints are kept. See "Pairing" below. |
 
 ## The wire
 
-- **Control stream:** one QUIC bidirectional stream, opened by the viewer. Each message is a `u32` length and a small binary message (`periscope_core::wire`). The viewer sends `Hello`; the host answers `Welcome`, `NeedPairing` (then `Pake` and `Proof` go each way) or `Rejected`. After that the viewer sends `Input` and `RequestKeyframe`.
+- **Control stream:** one QUIC bidirectional stream, opened by the viewer. Each message is a `u32` length and a small binary message (`periscope_core::wire`). The viewer sends `Hello`; the host answers `Welcome`, which lists its screens, `NeedPairing` (then `Pake` and `Proof` go each way) or `Rejected`. After that the viewer sends `Input`, `RequestKeyframe` and `SelectScreen`, and the host sends `ScreenChanged`, `CursorShape` and `CursorPosition`. `Clipboard` goes both ways.
 - **Video:** QUIC datagrams. Each encoded frame is cut into chunks with a 9-byte header: frame id, chunk index, chunk count, keyframe flag (`periscope_core::video`). The viewer drops a frame with a missing chunk, asks for a keyframe, and skips frames until one arrives.
-- **Mouse positions** are fractions of the host screen, so the host can scale the video without breaking input.
+- **Mouse positions** are fractions of the host screen being shown, both ways, so the host can scale the video without breaking input. The host is per-monitor DPI aware and works in physical pixels.
+- **Switching screens:** frame ids keep rising across the switch, and `ScreenChanged` says which id the new screen starts at. The viewer decodes on its own thread, so pictures of the old screen can come out after `ScreenChanged` arrives; it drops them by id.
 - **Colour:** H.264 carries YUV. Both ends use BT.601 with limited range, which is what OpenH264 does; the host's video processor is set to match (`periscope_core::yuv`).
 - **Profile:** the hardware encoder makes H.264 Baseline, because OpenH264 decodes only that. Any host works with any viewer.
 - **Keys** are USB HID usage codes, by position. `periscope_core::keys` maps them to Windows virtual keys and macOS key codes.
@@ -72,7 +74,7 @@ The mDNS announcement carries the host's fingerprint, so the viewer can list pai
 1. **Done.** End to end with the simple parts: `xcap`, `openh264`, `quinn`, `winit` + `wgpu`, `enigo`, `mdns-sd`. See "Step 1 results" below.
 2. **Done.** Pairing and certificate pinning. See "Pairing" above and "Step 2 results" below.
 3. Hardware encode and decode, and a GPU-only frame path. **Done on Windows**, see "Step 3 results" below. Left: VideoToolbox on macOS, and drawing the decoded texture without copying it to memory.
-4. Clipboard, several monitors, cursor channel.
+4. **Done.** Clipboard, several monitors, cursor channel. See "Step 4 results" below.
 5. Running as a service: secure desktop on Windows, login screen on macOS.
 
 ## Step 1 results
@@ -128,6 +130,25 @@ Found on the way:
 - NVIDIA's encoder refuses a B-frame count, but Baseline has none anyway.
 
 Not checked yet: a laptop where the built-in GPU drives the screen (Intel Quick Sync), AMD, the lock screen and display mode changes during a session, two separate machines, and macOS at all.
+
+## Step 4 results
+
+- **Screens:** `Welcome` lists the host's screens, primary first. The viewer picks one with `--screen N` or Ctrl+Alt+Shift+1 to 9. The host keeps each screen's capture once opened, so switching back is quick.
+- **Pointer:** the host polls the pointer every 8 ms and sends its shape when it changes and its position when it moves (`periscope-host/src/cursor.rs`). Black-and-white pointers, whose pixels can invert the screen, are drawn black with a white edge (`periscope_core::cursor`). Over the picture the viewer uses the shape as its own pointer, so it moves with no delay; elsewhere it draws the host's pointer on top of the picture with wgpu.
+- **Clipboard:** text only, up to 1 MB. `periscope_core::clipboard::ClipboardSync` remembers the last text sent or received, so text that came from the other side is not sent back. A view-only host sends its clipboard but ignores the viewer's.
+
+Checked on one Windows machine with two 4K screens, the second to the left of the first, host and viewer on the same machine:
+
+- Snapshots of both screens from the GPU and the software host, each with the pointer drawn with its hot spot in the right place. Asking for a third screen fails with a clear message.
+- The window on screen 2: 59 fps, the title says "screen 2 of 2", and the host's pointer is drawn sharp where the real one is.
+
+Found and fixed on the way:
+
+- enigo's absolute mouse moves reach only the main screen. On Windows the host uses `SendInput` with `MOUSEEVENTF_VIRTUALDESK` instead.
+- xcap could not open a second screen: it duplicates every screen before the one it wants, and its recorder never lets go of its own duplication. The software path on Windows now uses the host's own DXGI duplication and reads the image back to memory.
+- Right after a switch, the snapshot sometimes showed the old screen: decoded pictures overtook `ScreenChanged`. Fixed with the first frame id described under "The wire".
+
+Not checked yet: the clipboard between two machines (host and viewer on one machine share a clipboard), the Ctrl+Alt+Shift shortcuts and the pointer shape over the picture by hand, screens with different DPI, screens added or removed during a session, and macOS at all.
 
 ## References
 

@@ -10,7 +10,7 @@ use periscope_core::identity::{Fingerprint, Identity};
 use periscope_core::pairing::{self, Pairing, Role};
 use periscope_core::trust::TrustStore;
 use periscope_core::video::{EncodedFrame, Reassembler};
-use periscope_core::wire::{self, ControlMessage, InputEvent};
+use periscope_core::wire::{self, ControlMessage, CursorImage, InputEvent, ScreenInfo};
 use periscope_core::yuv::Nv12;
 use periscope_core::{ALPN, PROTOCOL_VERSION};
 use tokio::sync::mpsc;
@@ -19,20 +19,37 @@ use tokio::sync::mpsc;
 pub type Frame = Nv12;
 
 /// What the network side tells the window.
+#[derive(Debug)]
 pub enum Event {
     /// A new frame is in [`Session::latest`].
     Frame,
+    /// The host's pointer looks like this from now on.
+    CursorShape(Arc<CursorImage>),
+    /// Where the host's pointer is, as a fraction of the screen shown.
+    CursorPosition { x: f32, y: f32, visible: bool },
+    /// The host now sends this screen, an index into [`Session::screens`].
+    ScreenChanged(usize),
     /// The connection ended.
     Closed(String),
 }
 
+/// What [`Session::start`] should do besides showing video.
+#[derive(Clone, Copy)]
+pub struct StartOptions {
+    /// Decode on the CPU even where the GPU could.
+    pub software: bool,
+    /// Share clipboard text with the host.
+    pub clipboard: bool,
+}
+
 /// A connection that has passed the handshake.
 pub struct Session {
-    pub width: u32,
-    pub height: u32,
+    /// The host's screens, and the one it sends first.
+    pub screens: Vec<ScreenInfo>,
+    pub current: usize,
     /// The newest decoded frame. The window takes it; frames it never took
     /// are simply replaced, so a slow window never falls behind.
-    pub latest: Arc<Mutex<Option<Frame>>>,
+    pub latest: Arc<Latest>,
     conn: quinn::Connection,
     send: quinn::SendStream,
     recv: quinn::RecvStream,
@@ -50,6 +67,14 @@ pub struct Stream {
 impl Stream {
     pub fn send_input(&self, event: InputEvent) {
         let _ = self.control.send(ControlMessage::Input(event));
+    }
+
+    /// Asks the host for another of its screens. The host answers with
+    /// [`Event::ScreenChanged`].
+    pub fn select_screen(&self, index: usize) {
+        let _ = self.control.send(ControlMessage::SelectScreen {
+            index: index as u32,
+        });
     }
 
     /// Closes the connection and waits a moment for the host to hear it,
@@ -88,10 +113,10 @@ pub async fn connect(
         .with_context(|| format!("could not connect to {addr}"))?;
 
     match handshake(&conn, host_name, trust, ask_code).await {
-        Ok((width, height, send, recv)) => Ok(Session {
-            width,
-            height,
-            latest: Arc::new(Mutex::new(None)),
+        Ok((screens, current, send, recv)) => Ok(Session {
+            screens,
+            current,
+            latest: Arc::new(Latest::default()),
             conn,
             send,
             recv,
@@ -106,13 +131,13 @@ pub async fn connect(
 }
 
 /// From `Hello` to `Welcome`, pairing on the way if needed. Returns the
-/// host's screen size and the control stream.
+/// host's screens, the one it shows first, and the control stream.
 async fn handshake(
     conn: &quinn::Connection,
     host_name: &str,
     trust: Trust<'_>,
     ask_code: impl FnOnce() -> anyhow::Result<String>,
-) -> anyhow::Result<(u32, u32, quinn::SendStream, quinn::RecvStream)> {
+) -> anyhow::Result<(Vec<ScreenInfo>, usize, quinn::SendStream, quinn::RecvStream)> {
     let host = peer_fingerprint(conn)?;
     let paired = trust.hosts.get(host).is_some();
     let (mut send, mut recv) = conn.open_bi().await?;
@@ -159,7 +184,7 @@ async fn handshake(
     }
 
     match answer {
-        ControlMessage::Welcome { width, height } => Ok((width, height, send, recv)),
+        ControlMessage::Welcome { screens, current } => Ok((screens, current as usize, send, recv)),
         ControlMessage::Rejected { reason } => bail!("the host refused: {reason}"),
         other => bail!("expected Welcome, got {other:?}"),
     }
@@ -203,9 +228,12 @@ fn peer_fingerprint(conn: &quinn::Connection) -> anyhow::Result<Fingerprint> {
 
 impl Session {
     /// Starts receiving video and sending input. `notify` is called from
-    /// other threads for every [`Event`]. With `software`, decodes on the
-    /// CPU even where the GPU could. Must run inside the tokio runtime.
-    pub fn start(self, software: bool, notify: impl Fn(Event) + Send + Sync + 'static) -> Stream {
+    /// other threads for every [`Event`]. Must run inside the tokio runtime.
+    pub fn start(
+        self,
+        options: StartOptions,
+        notify: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Stream {
         let notify = Arc::new(notify);
         let (control, mut control_rx) = mpsc::unbounded_channel::<ControlMessage>();
         let Session {
@@ -226,18 +254,42 @@ impl Session {
             }
         });
 
-        // The host sends nothing more on the control stream; reading it
-        // tells us when it goes away.
+        let clipboard = options.clipboard.then(|| {
+            let control = control.clone();
+            crate::clipboard::spawn(move |text| {
+                let _ = control.send(ControlMessage::Clipboard { text });
+            })
+        });
+
+        // Control messages in, until the host goes away.
         {
             let notify = notify.clone();
             let conn = conn.clone();
+            let latest = latest.clone();
             tokio::spawn(async move {
-                let reason = match read_message(&mut recv).await {
-                    Ok(message) => format!("unexpected message {message:?}"),
-                    Err(_) => match conn.closed().await {
-                        quinn::ConnectionError::LocallyClosed => return,
-                        err => err.to_string(),
-                    },
+                let reason = loop {
+                    match read_message(&mut recv).await {
+                        Ok(ControlMessage::CursorShape(image)) => {
+                            notify(Event::CursorShape(Arc::new(image)))
+                        }
+                        Ok(ControlMessage::CursorPosition { x, y, visible }) => {
+                            notify(Event::CursorPosition { x, y, visible })
+                        }
+                        Ok(ControlMessage::ScreenChanged { index, first_frame }) => {
+                            latest.new_screen(first_frame);
+                            notify(Event::ScreenChanged(index as usize))
+                        }
+                        Ok(ControlMessage::Clipboard { text }) => {
+                            if let Some(clipboard) = &clipboard {
+                                let _ = clipboard.send(text);
+                            }
+                        }
+                        Ok(message) => break format!("unexpected message {message:?}"),
+                        Err(_) => match conn.closed().await {
+                            quinn::ConnectionError::LocallyClosed => return,
+                            err => break err.to_string(),
+                        },
+                    }
                 };
                 notify(Event::Closed(reason));
             });
@@ -248,6 +300,7 @@ impl Session {
         {
             let control = control.clone();
             let notify = notify.clone();
+            let software = options.software;
             std::thread::spawn(move || decode(frames_rx, latest, control, notify, software));
         }
         {
@@ -308,7 +361,7 @@ impl KeyframeAsker {
 
 fn decode(
     frames: std::sync::mpsc::Receiver<EncodedFrame>,
-    latest: Arc<Mutex<Option<Frame>>>,
+    latest: Arc<Latest>,
     control: mpsc::UnboundedSender<ControlMessage>,
     notify: Arc<dyn Fn(Event) + Send + Sync>,
     software: bool,
@@ -329,8 +382,9 @@ fn decode(
         match decoder.decode(&frame.data) {
             Ok(Some(picture)) => {
                 stats.add(started.elapsed(), &picture);
-                *latest.lock().unwrap() = Some(picture);
-                notify(Event::Frame);
+                if latest.put(frame.id, picture) {
+                    notify(Event::Frame);
+                }
             }
             Ok(None) => {}
             Err(err) => {
@@ -339,6 +393,60 @@ fn decode(
             }
         }
     }
+}
+
+/// The newest decoded picture, passed from the decode thread to whoever
+/// shows it.
+///
+/// After the host switches screens, pictures of the old screen may still
+/// come out of the decoder; they are dropped here.
+#[derive(Default)]
+pub struct Latest {
+    inner: Mutex<LatestInner>,
+}
+
+#[derive(Default)]
+struct LatestInner {
+    picture: Option<(u32, Frame)>,
+    /// Frames before this id show a screen the host no longer sends.
+    first_frame: u32,
+}
+
+impl Latest {
+    /// Takes the newest picture, if there is one not taken yet.
+    pub fn take(&self) -> Option<Frame> {
+        self.inner.lock().unwrap().picture.take().map(|(_, p)| p)
+    }
+
+    /// Keeps the picture decoded from frame `id`. Returns false if it shows
+    /// an old screen and was dropped.
+    fn put(&self, id: u32, picture: Frame) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if !is_at_or_after(id, inner.first_frame) {
+            return false;
+        }
+        inner.picture = Some((id, picture));
+        true
+    }
+
+    /// From now on, drops pictures from frames before `first_frame`.
+    fn new_screen(&self, first_frame: u32) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.first_frame = first_frame;
+        if inner
+            .picture
+            .as_ref()
+            .is_some_and(|(id, _)| !is_at_or_after(*id, first_frame))
+        {
+            inner.picture = None;
+        }
+    }
+}
+
+/// Whether frame `id` comes at or after `first`, allowing for ids that
+/// wrap around.
+fn is_at_or_after(id: u32, first: u32) -> bool {
+    (id.wrapping_sub(first) as i32) >= 0
 }
 
 /// Prints frame rate and decode time every few seconds.
@@ -457,5 +565,41 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn picture() -> Frame {
+        Frame::from_i420(2, 2, (&[0; 4], &[128], &[128]), (2, 1, 1))
+    }
+
+    #[test]
+    fn pictures_of_an_old_screen_are_dropped_after_a_switch() {
+        let latest = Latest::default();
+        assert!(latest.put(5, picture()));
+        // The host switched at frame 8: the waiting picture is old.
+        latest.new_screen(8);
+        assert!(latest.take().is_none());
+        assert!(!latest.put(7, picture()));
+        assert!(latest.put(8, picture()));
+        assert!(latest.take().is_some());
+    }
+
+    #[test]
+    fn a_new_screen_picture_decoded_before_the_switch_message_is_kept() {
+        let latest = Latest::default();
+        assert!(latest.put(9, picture()));
+        latest.new_screen(8);
+        assert!(latest.take().is_some());
+    }
+
+    #[test]
+    fn frame_ids_compare_across_wrapping() {
+        assert!(is_at_or_after(2, u32::MAX - 1));
+        assert!(!is_at_or_after(u32::MAX - 1, 2));
+        assert!(is_at_or_after(8, 8));
     }
 }

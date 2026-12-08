@@ -2,9 +2,10 @@
 //!
 //! It finds a host over mDNS (or takes an address), connects over QUIC,
 //! pairs with it the first time using the code the host shows, decodes the
-//! H.264 stream and draws it in a window, and sends mouse and keyboard input
-//! back.
+//! H.264 stream and draws it in a window with the host's pointer, sends
+//! mouse and keyboard input back, and shares clipboard text.
 
+mod clipboard;
 mod decode;
 mod discover;
 mod keymap;
@@ -27,7 +28,9 @@ struct Options {
     host: Option<String>,
     code: Option<String>,
     snapshot: Option<PathBuf>,
-    software: bool,
+    /// The host screen to show first, counting from 1.
+    screen: Option<usize>,
+    start: net::StartOptions,
     forget_hosts: bool,
 }
 
@@ -36,7 +39,11 @@ fn parse_args() -> anyhow::Result<Options> {
         host: None,
         code: None,
         snapshot: None,
-        software: false,
+        screen: None,
+        start: net::StartOptions {
+            software: false,
+            clipboard: true,
+        },
         forget_hosts: false,
     };
     let mut args = std::env::args().skip(1);
@@ -47,16 +54,30 @@ fn parse_args() -> anyhow::Result<Options> {
                 options.snapshot = Some(args.next().context("--snapshot needs a file name")?.into())
             }
             "--forget-hosts" => options.forget_hosts = true,
-            "--software" => options.software = true,
+            "--software" => options.start.software = true,
+            "--no-clipboard" => options.start.clipboard = false,
+            "--screen" => {
+                let n = args.next().context("--screen needs a number")?;
+                let n: usize = n
+                    .parse()
+                    .with_context(|| format!("bad screen number {n}"))?;
+                anyhow::ensure!(n > 0, "screens count from 1");
+                options.screen = Some(n);
+            }
             "--help" | "-h" => {
                 println!(
-                    "Usage: periscope [HOST[:PORT]] [--code CODE] [--snapshot FILE.png] [--software] [--forget-hosts]"
+                    "Usage: periscope [HOST[:PORT]] [--code CODE] [--screen N] [--snapshot FILE.png] [--software] [--no-clipboard] [--forget-hosts]"
                 );
                 println!();
                 println!("Without HOST, periscope looks for hosts on the LAN, paired ones first.");
                 println!("--code          the pairing code the host shows; asked for when needed");
                 println!("--snapshot      save the first frame to a file and quit, with no window");
+                println!(
+                    "--screen        the host screen to show, counting from 1 (default: its main one)"
+                );
+                println!("                in the window, Ctrl+Alt+Shift+1 to 9 switch screens");
                 println!("--software      decode on the CPU, even if the GPU can");
+                println!("--no-clipboard  do not share clipboard text with the host");
                 println!("--forget-hosts  unpair every host, then quit");
                 std::process::exit(0);
             }
@@ -107,57 +128,110 @@ fn run() -> anyhow::Result<()> {
         Some(code) => Ok(code),
         None => prompt("Pairing code shown by the host: "),
     }))?;
-    println!(
-        "Connected to {name}, screen {}x{}",
-        session.width, session.height
-    );
+    println!("Connected to {name}");
+    for (i, screen) in session.screens.iter().enumerate() {
+        println!(
+            "  screen {}: {}x{}{}",
+            i + 1,
+            screen.width,
+            screen.height,
+            if i == session.current { " (shown)" } else { "" }
+        );
+    }
+    let screen = match options.screen {
+        Some(n) if n > session.screens.len() => {
+            bail!("{name} has {} screen(s), not {n}", session.screens.len())
+        }
+        Some(n) => Some(n - 1).filter(|&i| i != session.current),
+        None => None,
+    };
 
     match options.snapshot {
-        Some(path) => snapshot(&runtime, session, options.software, &path),
-        None => window::run(&runtime, session, options.software, &name),
+        Some(path) => snapshot(&runtime, session, options.start, screen, &path),
+        None => window::run(&runtime, session, options.start, screen, &name),
     }
 }
 
-/// Saves the first frame that decodes, then quits. Useful to check the
-/// whole pipeline without a window.
+/// Saves the first frame that decodes, with the host's pointer drawn on
+/// it, then quits. Useful to check the whole pipeline without a window.
 fn snapshot(
     runtime: &tokio::runtime::Runtime,
     session: net::Session,
-    software: bool,
+    options: net::StartOptions,
+    screen: Option<usize>,
     path: &PathBuf,
 ) -> anyhow::Result<()> {
     let (tx, rx) = std::sync::mpsc::channel();
     let latest = session.latest.clone();
     let stream = {
         let _guard = runtime.enter();
-        session.start(software, move |event| {
+        session.start(options, move |event| {
             let _ = tx.send(event);
         })
     };
-    let result = match rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(net::Event::Frame) => save_frame(&latest, path),
-        Ok(net::Event::Closed(reason)) => {
-            Err(anyhow::anyhow!("the host closed the connection: {reason}"))
-        }
-        Err(_) => Err(anyhow::anyhow!("no frame arrived within 10 seconds")),
-    };
+    if let Some(index) = screen {
+        stream.select_screen(index);
+    }
+    let result = wait_for_picture(&rx, &latest, screen.is_some(), path);
     runtime.block_on(stream.close());
     result
 }
 
-fn save_frame(latest: &std::sync::Mutex<Option<net::Frame>>, path: &PathBuf) -> anyhow::Result<()> {
-    let frame = latest
-        .lock()
-        .unwrap()
-        .take()
-        .context("frame went missing")?;
-    let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.to_rgba())
+fn wait_for_picture(
+    rx: &std::sync::mpsc::Receiver<net::Event>,
+    latest: &net::Latest,
+    mut switching: bool,
+    path: &PathBuf,
+) -> anyhow::Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut cursor = None;
+    let mut position = None;
+    let mut frame = None;
+    // After the first frame, wait a little longer for the pointer.
+    let mut pointer_deadline = None;
+    loop {
+        let until = pointer_deadline.unwrap_or(deadline);
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(net::Event::Frame) => {
+                let taken = latest.take();
+                if !switching && frame.is_none() && taken.is_some() {
+                    frame = taken;
+                    pointer_deadline = Some(std::time::Instant::now() + Duration::from_millis(300));
+                }
+            }
+            Ok(net::Event::ScreenChanged(_)) => switching = false,
+            Ok(net::Event::CursorShape(image)) => cursor = Some(image),
+            Ok(net::Event::CursorPosition { x, y, visible }) => {
+                position = visible.then_some((x, y));
+            }
+            Ok(net::Event::Closed(reason)) => {
+                bail!("the host closed the connection: {reason}")
+            }
+            Err(_) => break,
+        }
+        if frame.is_some() && cursor.is_some() && position.is_some() {
+            break;
+        }
+    }
+    let frame = frame.context("no frame arrived within 10 seconds")?;
+    let mut rgba = frame.to_rgba();
+    let pointer = match (&cursor, position) {
+        (Some(image), Some((x, y))) => {
+            let px = (x * (frame.width - 1) as f32).round() as i32;
+            let py = (y * (frame.height - 1) as f32).round() as i32;
+            periscope_core::cursor::draw(&mut rgba, frame.width, frame.height, image, px, py);
+            format!(", pointer ({}x{}) at {px},{py}", image.width, image.height)
+        }
+        _ => ", pointer not on this screen".to_string(),
+    };
+    let image = image::RgbaImage::from_raw(frame.width, frame.height, rgba)
         .context("frame has the wrong size")?;
     image
         .save(path)
         .with_context(|| format!("could not save {}", path.display()))?;
     println!(
-        "Saved a {}x{} frame to {}",
+        "Saved a {}x{} frame to {}{pointer}",
         frame.width,
         frame.height,
         path.display()

@@ -1,46 +1,62 @@
 //! The viewer window: draws the host's screen with wgpu and turns mouse and
 //! keyboard events into input for the host.
+//!
+//! Inside the picture the local pointer takes the host pointer's shape, so it
+//! moves without waiting for the network. Elsewhere the host's pointer is
+//! drawn over the picture where the host says it is.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
-use periscope_core::wire::{InputEvent, MouseButton};
+use periscope_core::wire::{CursorImage, InputEvent, MouseButton, ScreenInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
-use winit::keyboard::PhysicalKey;
-use winit::window::{Window, WindowId};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::window::{Cursor, CursorIcon, CustomCursor, Window, WindowId};
 
 use crate::keymap;
-use crate::net::{Event, Frame, Session, Stream};
+use crate::net::{Event, Frame, Latest, Session, StartOptions, Stream};
 
-/// Opens the window and runs until it closes or the host goes away.
+/// Opens the window and runs until it closes or the host goes away. With
+/// `screen`, asks the host for that screen first.
 pub fn run(
     runtime: &tokio::runtime::Runtime,
     session: Session,
-    software: bool,
+    options: StartOptions,
+    screen: Option<usize>,
     name: &str,
 ) -> anyhow::Result<()> {
     let event_loop = EventLoop::<Event>::with_user_event().build()?;
     let proxy: Mutex<EventLoopProxy<Event>> = Mutex::new(event_loop.create_proxy());
-    let host_size = (session.width, session.height);
+    let screens = session.screens.clone();
+    let current = session.current;
     let latest = session.latest.clone();
     let stream = {
         let _guard = runtime.enter();
-        session.start(software, move |event| {
+        session.start(options, move |event| {
             let _ = proxy.lock().unwrap().send_event(event);
         })
     };
+    if let Some(index) = screen {
+        stream.select_screen(index);
+    }
     let mut app = App {
-        title: format!("{name} - periscope"),
-        host_size,
+        name: name.to_string(),
+        first_size: screens
+            .get(screen.unwrap_or(current))
+            .map_or((1920, 1080), |s| (s.width, s.height)),
+        screens,
+        current,
         latest,
         stream,
         window: None,
         gfx: None,
         pressed: HashSet::new(),
+        modifiers: ModifiersState::empty(),
+        pointer: Pointer::default(),
         error: None,
     };
     event_loop.run_app(&mut app)?;
@@ -52,15 +68,32 @@ pub fn run(
 }
 
 struct App {
-    title: String,
-    host_size: (u32, u32),
-    latest: Arc<Mutex<Option<Frame>>>,
+    name: String,
+    /// The size of the screen shown first, to size the window.
+    first_size: (u32, u32),
+    screens: Vec<ScreenInfo>,
+    current: usize,
+    latest: Arc<Latest>,
     stream: Stream,
     window: Option<Arc<Window>>,
     gfx: Option<Gfx>,
     /// Keys held down, so they can be let go if the window loses focus.
     pressed: HashSet<u16>,
+    modifiers: ModifiersState,
+    pointer: Pointer,
     error: Option<anyhow::Error>,
+}
+
+/// What the window knows about the host's pointer and the local one.
+#[derive(Default)]
+struct Pointer {
+    /// The host's pointer shape, as a local cursor.
+    shape: Option<CustomCursor>,
+    /// Where the host's pointer is, as a fraction of the screen shown, or
+    /// `None` when it is hidden or on another screen.
+    host: Option<(f32, f32)>,
+    /// Whether the local pointer is over the picture.
+    inside: bool,
 }
 
 impl App {
@@ -77,6 +110,85 @@ impl App {
             });
         }
     }
+
+    fn title(&self) -> String {
+        match self.screens.len() {
+            0 | 1 => format!("{} - periscope", self.name),
+            n => format!(
+                "{} - screen {} of {n} - periscope",
+                self.name,
+                self.current + 1
+            ),
+        }
+    }
+
+    fn set_shape(&mut self, event_loop: &ActiveEventLoop, image: &CursorImage) {
+        match CustomCursor::from_rgba(
+            image.rgba.clone(),
+            image.width,
+            image.height,
+            image.hot_x,
+            image.hot_y,
+        ) {
+            Ok(source) => self.pointer.shape = Some(event_loop.create_custom_cursor(source)),
+            Err(err) => eprintln!("could not use the host's pointer shape: {err}"),
+        }
+        if let Some(gfx) = &mut self.gfx {
+            gfx.set_pointer_image(image);
+        }
+        self.update_pointer();
+    }
+
+    /// Shows the local pointer the way the host's looks, and redraws when the
+    /// drawn host pointer may have moved.
+    fn update_pointer(&mut self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        let pointer = &self.pointer;
+        if pointer.inside {
+            let cursor: Cursor = match &pointer.shape {
+                Some(shape) => shape.clone().into(),
+                None => CursorIcon::Default.into(),
+            };
+            window.set_cursor(cursor);
+            window.set_cursor_visible(pointer.host.is_some() || pointer.shape.is_none());
+        } else {
+            window.set_cursor(CursorIcon::Default);
+            window.set_cursor_visible(true);
+        }
+        let overlay = if pointer.inside { None } else { pointer.host };
+        if let Some(gfx) = &mut self.gfx
+            && gfx.set_pointer_position(overlay)
+        {
+            window.request_redraw();
+        }
+    }
+
+    /// Ctrl+Alt+Shift with 1 to 9 picks a host screen. Returns whether the
+    /// key was used here, so it is not sent to the host.
+    fn screen_shortcut(&mut self, code: KeyCode, pressed: bool, repeat: bool) -> bool {
+        let wanted = ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SHIFT;
+        if !self.modifiers.contains(wanted) {
+            return false;
+        }
+        let digit = match code {
+            KeyCode::Digit1 => 0,
+            KeyCode::Digit2 => 1,
+            KeyCode::Digit3 => 2,
+            KeyCode::Digit4 => 3,
+            KeyCode::Digit5 => 4,
+            KeyCode::Digit6 => 5,
+            KeyCode::Digit7 => 6,
+            KeyCode::Digit8 => 7,
+            KeyCode::Digit9 => 8,
+            _ => return false,
+        };
+        if pressed && !repeat && digit < self.screens.len() && digit != self.current {
+            self.stream.select_screen(digit);
+        }
+        true
+    }
 }
 
 impl ApplicationHandler<Event> for App {
@@ -85,10 +197,10 @@ impl ApplicationHandler<Event> for App {
             return;
         }
         // Start at the host's size, scaled down to fit a typical screen.
-        let (w, h) = (self.host_size.0 as f64, self.host_size.1 as f64);
+        let (w, h) = (self.first_size.0 as f64, self.first_size.1 as f64);
         let scale = (1600.0 / w).min(900.0 / h).min(1.0);
         let attributes = Window::default_attributes()
-            .with_title(&self.title)
+            .with_title(self.title())
             .with_inner_size(LogicalSize::new(w * scale, h * scale));
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
@@ -106,6 +218,17 @@ impl ApplicationHandler<Event> for App {
             Event::Frame => {
                 if let Some(window) = &self.window {
                     window.request_redraw();
+                }
+            }
+            Event::CursorShape(image) => self.set_shape(event_loop, &image),
+            Event::CursorPosition { x, y, visible } => {
+                self.pointer.host = visible.then_some((x, y));
+                self.update_pointer();
+            }
+            Event::ScreenChanged(index) => {
+                self.current = index;
+                if let Some(window) = &self.window {
+                    window.set_title(&self.title());
                 }
             }
             Event::Closed(reason) => {
@@ -126,7 +249,7 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let frame = self.latest.lock().unwrap().take();
+                let frame = self.latest.take();
                 if let Some(gfx) = &mut self.gfx {
                     if let Some(frame) = frame {
                         gfx.upload(&frame);
@@ -135,9 +258,18 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if let Some((x, y)) = self.gfx.as_ref().and_then(|g| g.to_host(position)) {
+                let host = self.gfx.as_ref().and_then(|g| g.to_host(position));
+                if let Some((x, y)) = host {
                     self.stream.send_input(InputEvent::MouseMove { x, y });
                 }
+                if self.pointer.inside != host.is_some() {
+                    self.pointer.inside = host.is_some();
+                    self.update_pointer();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.pointer.inside = false;
+                self.update_pointer();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let button = match button {
@@ -159,18 +291,23 @@ impl ApplicationHandler<Event> for App {
                 };
                 self.stream.send_input(InputEvent::Scroll { dx, dy });
             }
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else {
                     return;
                 };
+                let pressed = event.state == ElementState::Pressed;
+                if self.screen_shortcut(code, pressed, event.repeat) {
+                    return;
+                }
                 let Some(usage) = keymap::hid_usage(code) else {
                     return;
                 };
-                let pressed = event.state == ElementState::Pressed;
                 if pressed {
                     self.pressed.insert(usage);
-                } else {
-                    self.pressed.remove(&usage);
+                } else if !self.pressed.remove(&usage) {
+                    // Pressed before the window had focus, or used here.
+                    return;
                 }
                 self.stream.send_input(InputEvent::Key { usage, pressed });
             }
@@ -181,7 +318,8 @@ impl ApplicationHandler<Event> for App {
 }
 
 /// The wgpu state: the host's screen as two NV12 planes, turned into colour
-/// by the shader and drawn letterboxed to keep its shape.
+/// by the shader and drawn letterboxed to keep its shape, and the host's
+/// pointer drawn over it when the local pointer is elsewhere.
 struct Gfx {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -190,6 +328,20 @@ struct Gfx {
     pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     screen: Option<Screen>,
+    pointer_pipeline: wgpu::RenderPipeline,
+    /// Where the pointer goes, in clip space: left, top, right, bottom.
+    pointer_rect: wgpu::Buffer,
+    pointer: Option<PointerImage>,
+    /// Where to draw the host's pointer, as a fraction of the screen.
+    pointer_at: Option<(f32, f32)>,
+}
+
+struct PointerImage {
+    bind_group: wgpu::BindGroup,
+    width: u16,
+    height: u16,
+    hot_x: u16,
+    hot_y: u16,
 }
 
 struct Screen {
@@ -231,6 +383,32 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         y + 2.017232 * c.x,
     );
     return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+"#;
+
+const POINTER_SHADER: &str = r#"
+@group(0) @binding(0) var<uniform> rect: vec4<f32>;
+@group(0) @binding(1) var image: texture_2d<f32>;
+@group(0) @binding(2) var image_sampler: sampler;
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+// Four corners as a triangle strip.
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> VertexOut {
+    let uv = vec2<f32>(f32(index & 1u), f32(index >> 1u));
+    var out: VertexOut;
+    out.position = vec4<f32>(mix(rect.xy, rect.zw, uv), 0.0, 1.0);
+    out.uv = uv;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    return textureSample(image, image_sampler, in.uv);
 }
 "#;
 
@@ -311,6 +489,45 @@ impl Gfx {
             ..Default::default()
         });
 
+        let pointer_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pointer"),
+            source: wgpu::ShaderSource::Wgsl(POINTER_SHADER.into()),
+        });
+        let pointer_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pointer"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &pointer_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &pointer_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let pointer_rect = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pointer rect"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         Ok(Self {
             surface,
             device,
@@ -319,7 +536,54 @@ impl Gfx {
             pipeline,
             sampler,
             screen: None,
+            pointer_pipeline,
+            pointer_rect,
+            pointer: None,
+            pointer_at: None,
         })
+    }
+
+    /// Uses `image` for the host's pointer from now on.
+    fn set_pointer_image(&mut self, image: &CursorImage) {
+        if image.width == 0 || image.height == 0 {
+            self.pointer = None;
+            return;
+        }
+        let (width, height) = (image.width as u32, image.height as u32);
+        let texture = self.plane("pointer", width, height, wgpu::TextureFormat::Rgba8Unorm);
+        self.write_plane(&texture, &image.rgba, width, height, 4);
+        let view = texture.create_view(&Default::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pointer"),
+            layout: &self.pointer_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.pointer_rect.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        self.pointer = Some(PointerImage {
+            bind_group,
+            width: image.width,
+            height: image.height,
+            hot_x: image.hot_x,
+            hot_y: image.hot_y,
+        });
+    }
+
+    /// Where to draw the host's pointer, or `None` to leave it out. Returns
+    /// whether the picture needs drawing again.
+    fn set_pointer_position(&mut self, at: Option<(f32, f32)>) -> bool {
+        std::mem::replace(&mut self.pointer_at, at) != at
     }
 
     fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -424,6 +688,7 @@ impl Gfx {
             },
         );
     }
+
     /// Where the host's screen sits in the window: as large as fits, centred.
     fn screen_rect(&self) -> Option<(f32, f32, f32, f32)> {
         let screen = self.screen.as_ref()?;
@@ -442,6 +707,31 @@ impl Gfx {
         ((0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy)).then_some((fx, fy))
     }
 
+    /// The scissor rectangle of the picture and the pointer's place in clip
+    /// space, when the host's pointer is to be drawn.
+    fn pointer_quad(&self) -> Option<([u32; 4], [f32; 4])> {
+        let image = self.pointer.as_ref()?;
+        let (fx, fy) = self.pointer_at?;
+        let (x, y, w, h) = self.screen_rect()?;
+        // Whole pixels, so the image stays sharp.
+        let left = (x + fx * w).round() - image.hot_x as f32;
+        let top = (y + fy * h).round() - image.hot_y as f32;
+        let right = left + image.width as f32;
+        let bottom = top + image.height as f32;
+        let (tw, th) = (self.config.width as f32, self.config.height as f32);
+        let quad = [
+            left / tw * 2.0 - 1.0,
+            1.0 - top / th * 2.0,
+            right / tw * 2.0 - 1.0,
+            1.0 - bottom / th * 2.0,
+        ];
+        let sx = (x.floor().max(0.0) as u32).min(self.config.width);
+        let sy = (y.floor().max(0.0) as u32).min(self.config.height);
+        let sw = ((x + w).ceil() as u32).min(self.config.width) - sx;
+        let sh = ((y + h).ceil() as u32).min(self.config.height) - sy;
+        (sw > 0 && sh > 0).then_some(([sx, sy, sw, sh], quad))
+    }
+
     fn draw(&mut self) {
         let output = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
@@ -453,6 +743,11 @@ impl Gfx {
             _ => return,
         };
         let view = output.texture.create_view(&Default::default());
+        let pointer = self.pointer_quad();
+        if let Some((_, quad)) = &pointer {
+            let bytes: Vec<u8> = quad.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            self.queue.write_buffer(&self.pointer_rect, 0, &bytes);
+        }
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -473,6 +768,15 @@ impl Gfx {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &screen.bind_group, &[]);
                 pass.draw(0..3, 0..1);
+            }
+            if let (Some((scissor, _)), Some(image)) = (pointer, &self.pointer) {
+                // Draw over the whole target, but only inside the picture.
+                let (w, h) = (self.config.width as f32, self.config.height as f32);
+                pass.set_viewport(0.0, 0.0, w, h, 0.0, 1.0);
+                pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+                pass.set_pipeline(&self.pointer_pipeline);
+                pass.set_bind_group(0, &image.bind_group, &[]);
+                pass.draw(0..4, 0..1);
             }
         }
         self.queue.submit([encoder.finish()]);

@@ -6,9 +6,9 @@ periscope is a LAN-only remote desktop in Rust for Windows and macOS. The main p
 
 ## Where things are
 
-- `crates/periscope-core`: what both ends agree on, with no OS or UI code: `wire` (control messages), `video` (frames to datagrams and back), `keys` (HID usage to OS key codes), `scale` (frame sizes), `h264` (NAL units, keyframes), `yuv` (NV12 and its colour rules), `identity` (certificates, the data folder), `trust` (paired peers), `pairing` (SPAKE2 and the proofs).
-- `crates/periscope-host`: runs on the machine being controlled. `capture` (the `Source` trait and the send loop), `gpu` (Windows: DXGI duplication, the D3D11 video processor, Media Foundation hardware encoders), `software` (xcap) and `encode` (OpenH264), `input` (enigo), and `main` (QUIC, mDNS, the session).
-- `crates/periscope-viewer`: runs on the machine you sit at. The binary is `periscope`. `discover` (mDNS), `net` (QUIC, the decode thread), `decode` (the `Decoder` trait and OpenH264), `mf_decode` (Windows: Media Foundation with DXVA), `window` (winit and wgpu, input events), `keymap` (winit keys to HID usage).
+- `crates/periscope-core`: what both ends agree on, with no OS or UI code: `wire` (control messages), `video` (frames to datagrams and back), `keys` (HID usage to OS key codes), `scale` (frame sizes), `cursor` (pointer images), `clipboard` (`ClipboardSync`, which stops text echoing back), `h264` (NAL units, keyframes), `yuv` (NV12 and its colour rules), `identity` (certificates, the data folder), `trust` (paired peers), `pairing` (SPAKE2 and the proofs).
+- `crates/periscope-host`: runs on the machine being controlled. `capture` (the `Source` trait and the send loop), `gpu` (Windows: DXGI duplication, the D3D11 video processor, Media Foundation hardware encoders), `software` (DXGI read back to memory on Windows, xcap on macOS) and `encode` (OpenH264), `screens` (the list of screens, DPI awareness), `input` (enigo; `SendInput` for mouse moves on Windows), `cursor` (the pointer's shape and position), `clipboard` (arboard), and `main` (QUIC, mDNS, the session).
+- `crates/periscope-viewer`: runs on the machine you sit at. The binary is `periscope`. `discover` (mDNS), `net` (QUIC, the decode thread), `decode` (the `Decoder` trait and OpenH264), `mf_decode` (Windows: Media Foundation with DXVA), `window` (winit and wgpu, input events, the host's pointer), `keymap` (winit keys to HID usage), `clipboard` (the same as the host's).
 - [docs/design.md](docs/design.md): the pipeline, the crates we use, and the platform problems we know about.
 
 ## Commands
@@ -29,7 +29,7 @@ cargo test --workspace --locked
 
 ## Rules
 
-- **Test on one machine** with the host's `--view-only` and the viewer's `--snapshot FILE.png`: that checks capture, encode, transport and decode without a window or moving your mouse. Both binaries take `--software`, so all four pairs of GPU and software paths can be checked; they must interoperate. Set `PERISCOPE_HOME` to a temp folder, a different one for the host and the viewer, so tests do not change the user's own pairings.
+- **Test on one machine** with the host's `--view-only` and the viewer's `--snapshot FILE.png`: that checks capture, encode, transport and decode without a window or moving your mouse. Both binaries take `--software`, so all four pairs of GPU and software paths can be checked; they must interoperate. The viewer's `--screen 2` checks a second screen where there is one. Set `PERISCOPE_HOME` to a temp folder, a different one for the host and the viewer, so tests do not change the user's own pairings.
 - **Latency comes first.** No buffering of frames on either end. Frames stay on the GPU where the platform allows it.
 - **Platform code sits behind a trait** in the host and viewer, with one module per OS (`#[cfg(windows)]`, `#[cfg(target_os = "macos")]`). Code above the trait does not use `cfg`.
 - **Logic that can be tested belongs in periscope-core.** OS code stays thin.

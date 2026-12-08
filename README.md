@@ -4,7 +4,7 @@ A remote desktop for your local network, written in Rust. It runs on Windows and
 
 Run `periscope-host` on the machine you want to control and `periscope` on the machine you sit at. The viewer finds hosts on the LAN by itself; there is no account, cloud relay or port forwarding.
 
-**Status:** early prototype (step 3 of [the plan](docs/design.md#order-of-work)). It works end to end, but see the limits below.
+**Status:** early prototype (step 4 of [the plan](docs/design.md#order-of-work)). It works end to end, but see the limits below.
 
 ## Use it
 
@@ -22,6 +22,12 @@ cargo run --release -p periscope-viewer
 
 With no address, the viewer looks for hosts on the LAN over mDNS, paired ones first. To pick a host, give its address: `periscope 192.168.1.20`.
 
+### In the window
+
+- The viewer shows the host's main screen first and lists the others when it connects. Ctrl+Alt+Shift+1 to 9 switch to another screen; the title says which one you see.
+- Over the picture, your pointer takes the shape of the host's. When your pointer is elsewhere, the host's pointer is drawn where it is, so you can see someone else move it.
+- Text you copy on one machine can be pasted on the other.
+
 ### Pairing
 
 The first time a viewer connects to a host, it asks for the code the host prints. After that the two remember each other and no code is needed. Pairing also proves that the viewer is talking to the real host and not to someone in the middle of the network, so a viewer that asks for a code again for a host it has paired with is a warning sign, unless the host was reinstalled or told to forget its viewers.
@@ -32,24 +38,29 @@ The first time a viewer connects to a host, it asks for the code the host prints
 
 Host options:
 
-- `--view-only`: show the screen but ignore the viewer's mouse and keyboard.
+- `--view-only`: show the screen but ignore the viewer's mouse, keyboard and clipboard text.
 - `--max-width PIXELS`: shrink the screen to at most this width before encoding. By default the screen is sent at full size on Windows with a hardware encoder, and at most 1920 wide in software.
 - `--software`: capture and encode on the CPU even if the GPU could. Slower; for comparing, or if the GPU path misbehaves.
+- `--no-clipboard`: do not share clipboard text with the viewer.
 - `--port PORT`: listen on another UDP port. The default is 47800.
 - `--forget-viewers`: unpair every viewer, then quit.
 
 Viewer options:
 
 - `--code CODE`: the pairing code, when the viewer has not paired with the host yet. Without it, the viewer asks.
-- `--snapshot FILE.png`: save the first frame and quit, with no window.
+- `--screen N`: show the host's screen N first, counting from 1.
+- `--snapshot FILE.png`: save the first frame, with the host's pointer drawn on it, and quit, with no window.
 - `--software`: decode on the CPU even if the GPU could.
+- `--no-clipboard`: do not share clipboard text with the host.
 - `--forget-hosts`: unpair every host, then quit.
 
 ## Limits
 
 - On Windows the screen is captured and encoded on the GPU (NVIDIA, Intel or AMD), and a 4K screen runs at 60 frames per second. The host prints which encoder it uses. Without a hardware encoder, and on macOS for now, video is encoded in software: about 30 frames per second at 1920x1080, with blurry small text on high-resolution screens.
-- Only the primary monitor is shared. The host's cursor is not drawn into the video; the viewer shows its own.
-- Keys are sent by position, so Ctrl stays Ctrl between Windows and macOS. Clipboard sharing is not done.
+- One host screen at a time.
+- Keys are sent by position, so Ctrl stays Ctrl between Windows and macOS.
+- The clipboard is shared as plain text only, up to 1 MB. Pictures and files are not.
+- macOS: the host does not send its pointer yet.
 - macOS: the host needs Screen Recording and Accessibility permission, in System Settings > Privacy & Security.
 - Windows: input does not reach windows running as administrator, UAC prompts or the lock screen.
 

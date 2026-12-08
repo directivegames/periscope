@@ -7,7 +7,7 @@
 //! laptop with two GPUs is usually the built-in one.
 
 mod convert;
-mod duplication;
+pub mod duplication;
 mod encoder;
 mod mf;
 
@@ -37,9 +37,9 @@ unsafe impl Send for GpuSource {}
 impl GpuSource {
     /// Opens the primary screen and checks that the encoder starts, so a
     /// machine without one falls back to software at once, not mid-session.
-    pub fn open(max_width: Option<u32>) -> anyhow::Result<Self> {
+    pub fn open(name: &str, max_width: Option<u32>) -> anyhow::Result<Self> {
         mf::startup()?;
-        let mut duplication = Duplication::open()?;
+        let mut duplication = Duplication::open(name)?;
         // Wait for the first image so the converter and encoder can be made
         // now. The first frame of a duplication always has an image.
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -106,10 +106,6 @@ impl Source for GpuSource {
             "GPU capture on {}, {encoder}, {size}",
             self.duplication.adapter_name()
         )
-    }
-
-    fn screen_size(&self) -> (u32, u32) {
-        self.duplication.screen_size()
     }
 
     fn next(&mut self, want_keyframe: &AtomicBool, wait: Duration) -> anyhow::Result<Vec<Encoded>> {

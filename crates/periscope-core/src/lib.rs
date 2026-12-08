@@ -5,6 +5,8 @@
 //! the key table and the names used for discovery. It has no OS or UI code,
 //! so it can be tested anywhere.
 
+pub mod clipboard;
+pub mod cursor;
 pub mod h264;
 pub mod identity;
 pub mod keys;
@@ -16,7 +18,7 @@ pub mod wire;
 pub mod yuv;
 
 /// Bumped whenever a message changes in a way an older peer cannot read.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The ALPN name both ends put in the TLS handshake, so a QUIC peer that is
 /// not periscope fails at once.

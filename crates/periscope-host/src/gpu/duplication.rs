@@ -8,9 +8,10 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
     ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::{
@@ -37,12 +38,14 @@ pub struct Duplication {
     /// Goes up each time `image` is a new texture, so views of the old one
     /// are made again.
     generation: u64,
+    /// A texture the CPU can read, for [`read`](Self::read), and its size.
+    staging: Option<(ID3D11Texture2D, (u32, u32))>,
 }
 
 impl Duplication {
-    /// Duplicates the primary screen, on the GPU that drives it.
-    pub fn open() -> anyhow::Result<Self> {
-        let (adapter, output) = primary_output()?;
+    /// Duplicates the screen the OS calls `name`, on the GPU that drives it.
+    pub fn open(name: &str) -> anyhow::Result<Self> {
+        let (adapter, output) = find_output(name)?;
         let adapter_desc = unsafe { adapter.GetDesc1()? };
         let adapter_name = String::from_utf16_lossy(&adapter_desc.Description)
             .trim_end_matches('\0')
@@ -93,6 +96,7 @@ impl Duplication {
             image: None,
             image_size: (0, 0),
             generation: 0,
+            staging: None,
         })
     }
 
@@ -158,6 +162,60 @@ impl Duplication {
         copied
     }
 
+    /// Copies the newest image into `pixels` as BGRA, rows packed tight.
+    /// Returns its size, or `None` if there is no image yet. For the
+    /// software path, which encodes on the CPU.
+    pub fn read(&mut self, pixels: &mut Vec<u8>) -> anyhow::Result<Option<(u32, u32)>> {
+        let Some(image) = &self.image else {
+            return Ok(None);
+        };
+        let (width, height) = self.image_size;
+        if self
+            .staging
+            .as_ref()
+            .is_none_or(|(_, size)| *size != self.image_size)
+        {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { image.GetDesc(&mut desc) };
+            let desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+                ..desc
+            };
+            let mut staging = None;
+            unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut staging)) }
+                .context("could not make a texture to read the screen image")?;
+            self.staging = Some((staging.context("no staging texture")?, self.image_size));
+        }
+        let (staging, _) = self.staging.as_ref().expect("made above");
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.context.CopyResource(staging, image);
+            self.context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .context("could not read the screen image")?;
+        }
+        // Desktop duplication always gives B8G8R8A8.
+        let row = width as usize * 4;
+        pixels.clear();
+        pixels.reserve(row * height as usize);
+        for y in 0..height as usize {
+            // Safe: the mapped texture has `height` rows `RowPitch` apart,
+            // each at least `row` bytes long.
+            let line = unsafe {
+                std::slice::from_raw_parts(
+                    (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
+                    row,
+                )
+            };
+            pixels.extend_from_slice(line);
+        }
+        unsafe { self.context.Unmap(staging, 0) };
+        Ok(Some((width, height)))
+    }
+
     fn copy_image(
         &mut self,
         info: &DXGI_OUTDUPL_FRAME_INFO,
@@ -192,11 +250,11 @@ impl Duplication {
     }
 }
 
-/// The screen at the desktop's origin, and the GPU it is connected to.
-fn primary_output() -> anyhow::Result<(IDXGIAdapter1, windows::Win32::Graphics::Dxgi::IDXGIOutput)>
-{
+/// The screen the OS calls `name`, and the GPU it is connected to.
+fn find_output(
+    name: &str,
+) -> anyhow::Result<(IDXGIAdapter1, windows::Win32::Graphics::Dxgi::IDXGIOutput)> {
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.context("could not start DXGI")?;
-    let mut first = None;
     for a in 0.. {
         let adapter = match unsafe { factory.EnumAdapters1(a) } {
             Ok(adapter) => adapter,
@@ -210,17 +268,11 @@ fn primary_output() -> anyhow::Result<(IDXGIAdapter1, windows::Win32::Graphics::
                 Err(err) => return Err(err.into()),
             };
             let desc = unsafe { output.GetDesc()? };
-            if !desc.AttachedToDesktop.as_bool() {
-                continue;
-            }
-            let rect = desc.DesktopCoordinates;
-            if rect.left == 0 && rect.top == 0 {
+            let device = String::from_utf16_lossy(&desc.DeviceName);
+            if desc.AttachedToDesktop.as_bool() && device.trim_end_matches(' ') == name {
                 return Ok((adapter, output));
-            }
-            if first.is_none() {
-                first = Some((adapter.clone(), output));
             }
         }
     }
-    first.context("no screen is attached to the desktop")
+    anyhow::bail!("no GPU drives screen {name}")
 }
