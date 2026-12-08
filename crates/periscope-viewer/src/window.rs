@@ -165,6 +165,24 @@ impl App {
         }
     }
 
+    /// Ctrl+Alt+End presses Ctrl+Alt+Del on the host, as in Remote Desktop:
+    /// Windows keeps Ctrl+Alt+Del on this machine for itself. Where it gets
+    /// through, as on macOS, Ctrl+Alt+Delete does the same. Returns whether
+    /// the key was used here, so it is not sent to the host.
+    fn ctrl_alt_del_shortcut(&mut self, code: KeyCode, pressed: bool, repeat: bool) -> bool {
+        let wanted = ModifiersState::CONTROL | ModifiersState::ALT;
+        if !self.modifiers.contains(wanted)
+            || self.modifiers.contains(ModifiersState::SHIFT)
+            || !matches!(code, KeyCode::End | KeyCode::Delete)
+        {
+            return false;
+        }
+        if pressed && !repeat {
+            self.stream.send_ctrl_alt_del();
+        }
+        true
+    }
+
     /// Ctrl+Alt+Shift with 1 to 9 picks a host screen. Returns whether the
     /// key was used here, so it is not sent to the host.
     fn screen_shortcut(&mut self, code: KeyCode, pressed: bool, repeat: bool) -> bool {
@@ -298,7 +316,9 @@ impl ApplicationHandler<Event> for App {
                     return;
                 };
                 let pressed = event.state == ElementState::Pressed;
-                if self.screen_shortcut(code, pressed, event.repeat) {
+                if self.screen_shortcut(code, pressed, event.repeat)
+                    || self.ctrl_alt_del_shortcut(code, pressed, event.repeat)
+                {
                     return;
                 }
                 let Some(usage) = keymap::hid_usage(code) else {

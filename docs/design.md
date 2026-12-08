@@ -28,7 +28,7 @@ viewer: input --------> QUIC control stream ----------> host: inject input
 
 ## The wire
 
-- **Control stream:** one QUIC bidirectional stream, opened by the viewer. Each message is a `u32` length and a small binary message (`periscope_core::wire`). The viewer sends `Hello`; the host answers `Welcome`, which lists its screens, `NeedPairing` (then `Pake` and `Proof` go each way) or `Rejected`. After that the viewer sends `Input`, `RequestKeyframe` and `SelectScreen`, and the host sends `ScreenChanged`, `CursorShape` and `CursorPosition`. `Clipboard` goes both ways.
+- **Control stream:** one QUIC bidirectional stream, opened by the viewer. Each message is a `u32` length and a small binary message (`periscope_core::wire`). The viewer sends `Hello`; the host answers `Welcome`, which lists its screens, `NeedPairing` (then `Pake` and `Proof` go each way) or `Rejected`. After that the viewer sends `Input`, `RequestKeyframe`, `SelectScreen` and `SecureAttention` (Ctrl+Alt+Del), and the host sends `ScreenChanged`, `CursorShape` and `CursorPosition`. `Clipboard` goes both ways.
 - **Video:** QUIC datagrams. Each encoded frame is cut into chunks with a 9-byte header: frame id, chunk index, chunk count, keyframe flag (`periscope_core::video`). The viewer drops a frame with a missing chunk, asks for a keyframe, and skips frames until one arrives.
 - **Mouse positions** are fractions of the host screen being shown, both ways, so the host can scale the video without breaking input. The host is per-monitor DPI aware and works in physical pixels.
 - **Switching screens:** frame ids keep rising across the switch, and `ScreenChanged` says which id the new screen starts at. The viewer decodes on its own thread, so pictures of the old screen can come out after `ScreenChanged` arrives; it drops them by id.
@@ -67,7 +67,7 @@ The mDNS announcement carries the host's fingerprint, so the viewer can list pai
 
 - `SendInput` does not reach elevated windows (UIPI) unless the host is elevated or uses `uiAccess`, which needs a signed binary under Program Files. The service's host runs as SYSTEM, which is enough.
 - UAC prompts and the lock screen are on the secure desktop. Reaching them needs a SYSTEM service that starts a helper in the user's session on the `winlogon` desktop. See "Step 5 results".
-- Ctrl+Alt+Del cannot be sent with `SendInput`. `SendSAS` can, from a service, if the policy allows software to send it. Not done yet.
+- Ctrl+Alt+Del cannot be sent with `SendInput`. `SendSAS` can, from a service, if the `SoftwareSASGeneration` policy allows services to. See "Step 5 results".
 - DXGI Desktop Duplication gives a frame only when the screen changes; Windows.Graphics.Capture streams steadily.
 
 ## Order of work
@@ -76,7 +76,7 @@ The mDNS announcement carries the host's fingerprint, so the viewer can list pai
 2. **Done.** Pairing and certificate pinning. See "Pairing" above and "Step 2 results" below.
 3. Hardware encode and decode, and a GPU-only frame path. **Done on Windows**, see "Step 3 results" below. Left: VideoToolbox on macOS, and drawing the decoded texture without copying it to memory.
 4. **Done.** Clipboard, several monitors, cursor channel. See "Step 4 results" below.
-5. Running as a service: secure desktop on Windows, login screen on macOS. **Done on Windows**, see "Step 5 results" below. Left: macOS, and Ctrl+Alt+Del.
+5. Running as a service: secure desktop on Windows, login screen on macOS. **Done on Windows**, see "Step 5 results" below. Left: macOS.
 
 ## Step 1 results
 
@@ -172,7 +172,11 @@ Found on the way:
 - A UAC prompt's dimmed background comes through black; the prompt itself is sharp.
 - Snapshots one second apart, each on a new connection, missed a short UAC prompt: no thread follows the desktop while no viewer is connected. Hence `--every`, which keeps one connection open.
 
-Not checked yet: input on the secure desktop (the test was view-only), switching users, the login screen after a restart before anyone signs in, and a viewer on another machine through the firewall rule.
+**Ctrl+Alt+Del.** The viewer sends `SecureAttention` for Ctrl+Alt+End in the window, or once with `--ctrl-alt-del`. Windows takes Ctrl+Alt+Del only from a service, through `SendSAS`, and only if the `SoftwareSASGeneration` policy allows services. So the host signals a named event that only SYSTEM may signal, and the service, which waits on it, calls `SendSAS`. `service install` turns the policy's services bit on if it is off and notes the old value; `uninstall` turns it off again only if install turned it on.
+
+Checked with the service installed and accepting input: `--ctrl-alt-del` brought up the Ctrl+Alt+Del screen, and the viewer saw its menu (Lock, Switch user, Sign out, Task Manager, Cancel) on its black background. A host that is not a service says it needs the service.
+
+Not checked yet: clicking on the secure desktop from a viewer (the tests sent no mouse input), switching users, the login screen after a restart before anyone signs in, and a viewer on another machine through the firewall rule.
 
 **macOS.** [platform/macos/com.periscope.host.plist](../platform/macos/com.periscope.host.plist) is a launchd agent for `/Library/LaunchAgents`, loaded both at the login window (as root) and in each user's session. Not tested: nobody has run periscope on a Mac yet.
 

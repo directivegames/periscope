@@ -40,6 +40,8 @@ pub struct StartOptions {
     pub software: bool,
     /// Share clipboard text with the host.
     pub clipboard: bool,
+    /// Ask the host for Ctrl+Alt+Del once connected.
+    pub ctrl_alt_del: bool,
 }
 
 /// A connection that has passed the handshake.
@@ -67,6 +69,11 @@ pub struct Stream {
 impl Stream {
     pub fn send_input(&self, event: InputEvent) {
         let _ = self.control.send(ControlMessage::Input(event));
+    }
+
+    /// Asks the host to press Ctrl+Alt+Del, which it cannot get as keys.
+    pub fn send_ctrl_alt_del(&self) {
+        let _ = self.control.send(ControlMessage::SecureAttention);
     }
 
     /// Asks the host to send a whole picture again, even if the screen has
@@ -259,6 +266,10 @@ impl Session {
                 }
             }
         });
+
+        if options.ctrl_alt_del {
+            let _ = control.send(ControlMessage::SecureAttention);
+        }
 
         let clipboard = options.clipboard.then(|| {
             let control = control.clone();

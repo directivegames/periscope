@@ -121,6 +121,9 @@ pub enum ControlMessage {
     Clipboard {
         text: String,
     },
+    /// The viewer wants Ctrl+Alt+Del pressed on the host. Windows does not
+    /// take it as ordinary keys.
+    SecureAttention,
 }
 
 impl ControlMessage {
@@ -193,6 +196,7 @@ impl ControlMessage {
                 out.push(12);
                 put_str(&mut out, text);
             }
+            ControlMessage::SecureAttention => out.push(13),
         }
         let len = (out.len() - 4) as u32;
         out[..4].copy_from_slice(&len.to_le_bytes());
@@ -271,6 +275,7 @@ impl ControlMessage {
                 visible: r.bool()?,
             },
             12 => ControlMessage::Clipboard { text: r.string()? },
+            13 => ControlMessage::SecureAttention,
             tag => bail!("unknown control message {tag}"),
         };
         ensure!(
@@ -458,6 +463,7 @@ mod tests {
         round_trip(ControlMessage::Clipboard {
             text: "copied ✂ text".into(),
         });
+        round_trip(ControlMessage::SecureAttention);
         round_trip(ControlMessage::Rejected {
             reason: "wrong code".into(),
         });

@@ -27,6 +27,7 @@ With no address, the viewer looks for hosts on the LAN over mDNS, paired ones fi
 - The viewer shows the host's main screen first and lists the others when it connects. Ctrl+Alt+Shift+1 to 9 switch to another screen; the title says which one you see.
 - Over the picture, your pointer takes the shape of the host's. When your pointer is elsewhere, the host's pointer is drawn where it is, so you can see someone else move it.
 - Text you copy on one machine can be pasted on the other.
+- Ctrl+Alt+End presses Ctrl+Alt+Del on the host, as in Remote Desktop: Windows keeps Ctrl+Alt+Del on your own machine for itself. On a Mac, Ctrl+Option+Delete works too. The host must run as a service for this.
 
 ### Run as a service (Windows)
 
@@ -39,7 +40,8 @@ periscope-host service install
 - Host options go after `install`, such as `periscope-host service install --view-only`.
 - The service has its own identity and paired viewers, in `%ProgramData%\periscope`, which only administrators can open. `periscope-host service code` prints its pairing code. Its log is `%ProgramData%\periscope\host.log`.
 - It adds a firewall rule that lets viewers in on private and work networks, not public ones.
-- `periscope-host service uninstall` removes the service and the firewall rule, but keeps the pairings.
+- It turns on the Windows policy that lets services press Ctrl+Alt+Del (`SoftwareSASGeneration`), if it is off. Group Policy may turn it off again on managed machines.
+- `periscope-host service uninstall` removes the service and the firewall rule, and turns the policy back off if install turned it on. It keeps the pairings.
 
 ### Pairing
 
@@ -66,6 +68,7 @@ Viewer options:
 - `--every SECONDS`: with `--snapshot`, keep the connection open and save `FILE-1.png`, `FILE-2.png` and so on this often, until the host goes away.
 - `--software`: decode on the CPU even if the GPU could.
 - `--no-clipboard`: do not share clipboard text with the host.
+- `--ctrl-alt-del`: press Ctrl+Alt+Del on the host once connected.
 - `--forget-hosts`: unpair every host, then quit.
 
 ## Limits
@@ -76,7 +79,7 @@ Viewer options:
 - The clipboard is shared as plain text only, up to 1 MB. Pictures and files are not.
 - macOS: the host does not send its pointer yet.
 - macOS: the host needs Screen Recording and Accessibility permission, in System Settings > Privacy & Security. [platform/macos](platform/macos/com.periscope.host.plist) has a launchd file to run it at the login window, not tested yet.
-- Windows: without the service, input does not reach windows running as administrator, UAC prompts or the lock screen. Ctrl+Alt+Del cannot be sent yet.
+- Windows: without the service, input does not reach windows running as administrator, UAC prompts or the lock screen, and Ctrl+Alt+Del cannot be pressed.
 
 ## Build
 

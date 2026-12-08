@@ -155,6 +155,25 @@ fn service_command(_args: &[String]) -> anyhow::Result<()> {
     bail!("`periscope-host service` is for Windows; on macOS, see docs/design.md")
 }
 
+/// Presses Ctrl+Alt+Del for the viewer. Windows takes it only from a
+/// service, so the host asks the one that started it.
+#[cfg(windows)]
+fn ctrl_alt_del(options: &Options) {
+    if !options.service_helper {
+        println!("Ctrl+Alt+Del needs the host to run as a service; see `periscope-host service`");
+        return;
+    }
+    match service::request_ctrl_alt_del() {
+        Ok(()) => println!("Asked the service for Ctrl+Alt+Del"),
+        Err(err) => eprintln!("could not press Ctrl+Alt+Del: {err:#}"),
+    }
+}
+
+#[cfg(not(windows))]
+fn ctrl_alt_del(_options: &Options) {
+    println!("Ctrl+Alt+Del is only for Windows hosts");
+}
+
 /// Where the identity and paired viewers live. The service's host keeps
 /// its own, apart from any user's.
 fn data_dir(options: &Options) -> anyhow::Result<std::path::PathBuf> {
@@ -491,6 +510,11 @@ async fn serve(
                     && let Some(clipboard) = &clipboard
                 {
                     let _ = clipboard.send(text);
+                }
+            }
+            Ok(ControlMessage::SecureAttention) => {
+                if !options.view_only {
+                    ctrl_alt_del(options);
                 }
             }
             Ok(other) => break Err(anyhow::anyhow!("unexpected message {other:?}")),

@@ -46,6 +46,7 @@ fn parse_args() -> anyhow::Result<Options> {
         start: net::StartOptions {
             software: false,
             clipboard: true,
+            ctrl_alt_del: false,
         },
         forget_hosts: false,
     };
@@ -67,6 +68,7 @@ fn parse_args() -> anyhow::Result<Options> {
             "--forget-hosts" => options.forget_hosts = true,
             "--software" => options.start.software = true,
             "--no-clipboard" => options.start.clipboard = false,
+            "--ctrl-alt-del" => options.start.ctrl_alt_del = true,
             "--screen" => {
                 let n = args.next().context("--screen needs a number")?;
                 let n: usize = n
@@ -77,7 +79,7 @@ fn parse_args() -> anyhow::Result<Options> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: periscope [HOST[:PORT]] [--code CODE] [--screen N] [--snapshot FILE.png [--every SECONDS]] [--software] [--no-clipboard] [--forget-hosts]"
+                    "Usage: periscope [HOST[:PORT]] [--code CODE] [--screen N] [--snapshot FILE.png [--every SECONDS]] [--software] [--no-clipboard] [--ctrl-alt-del] [--forget-hosts]"
                 );
                 println!();
                 println!("Without HOST, periscope looks for hosts on the LAN, paired ones first.");
@@ -91,6 +93,8 @@ fn parse_args() -> anyhow::Result<Options> {
                 println!("                in the window, Ctrl+Alt+Shift+1 to 9 switch screens");
                 println!("--software      decode on the CPU, even if the GPU can");
                 println!("--no-clipboard  do not share clipboard text with the host");
+                println!("--ctrl-alt-del  press Ctrl+Alt+Del on the host once connected");
+                println!("                in the window, Ctrl+Alt+End does it");
                 println!("--forget-hosts  unpair every host, then quit");
                 std::process::exit(0);
             }

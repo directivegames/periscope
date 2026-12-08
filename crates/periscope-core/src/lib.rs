@@ -18,7 +18,7 @@ pub mod wire;
 pub mod yuv;
 
 /// Bumped whenever a message changes in a way an older peer cannot read.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The ALPN name both ends put in the TLS handshake, so a QUIC peer that is
 /// not periscope fails at once.

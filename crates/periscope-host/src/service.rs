@@ -10,6 +10,11 @@
 //! The service keeps its own identity, paired viewers, pairing code and
 //! log in `%ProgramData%\periscope`, which only SYSTEM and administrators
 //! can read.
+//!
+//! Windows takes Ctrl+Alt+Del only from a service, through `SendSAS`, and
+//! only if the `SoftwareSASGeneration` policy allows it. So the host asks
+//! the service by signalling an event, and `service install` turns the
+//! policy on for services.
 
 use std::ffi::c_void;
 use std::io::Write;
@@ -23,16 +28,22 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
-    HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LocalFree, NO_ERROR, SetHandleInformation, WAIT_OBJECT_0,
+    ERROR_SUCCESS, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LocalFree, NO_ERROR, SetHandleInformation,
+    WAIT_OBJECT_0,
 };
+use windows::Win32::Security::Authentication::Identity::SendSAS;
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, DuplicateTokenEx, GetSecurityDescriptorDacl,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SecurityImpersonation,
-    SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
-    TokenPrimary, TokenSessionId,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
+    TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, TokenSessionId,
+};
+use windows::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD, RegDeleteKeyValueW, RegGetValueW,
+    RegSetKeyValueW,
 };
 use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 use windows::Win32::System::Services::{
@@ -48,8 +59,9 @@ use windows::Win32::System::Services::{
     StartServiceCtrlDispatcherW, StartServiceW,
 };
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken,
-    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CreateEventW, CreateProcessAsUserW, EVENT_MODIFY_STATE, GetCurrentProcess,
+    OpenEventW, OpenProcessToken, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+    SetEvent, TerminateProcess, WaitForSingleObject,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -58,6 +70,13 @@ const DISPLAY_NAME: &str = "periscope host";
 const FIREWALL_RULE: &str = "periscope host";
 /// The standard `DELETE` access right, which the service APIs take as a u32.
 const DELETE: u32 = 0x0001_0000;
+/// The event the host signals to ask the service for Ctrl+Alt+Del.
+const CTRL_ALT_DEL_EVENT: PCWSTR = w!("Global\\periscope-ctrl-alt-del");
+/// The policy that says who may send Ctrl+Alt+Del: a bit for services (1)
+/// and one for Ease of Access programs (2).
+const POLICY_KEY: PCWSTR = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System");
+const POLICY_VALUE: PCWSTR = w!("SoftwareSASGeneration");
+const POLICY_SERVICES: u32 = 1;
 /// How long to wait before starting a host that stopped by itself again.
 const RESTART_DELAY: Duration = Duration::from_secs(5);
 /// The log is started afresh, keeping one old copy, beyond this size.
@@ -190,6 +209,9 @@ fn install(host_args: &[String]) -> anyhow::Result<()> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("could not make {}", dir.display()))?;
     protect(&dir)?;
+    if let Err(err) = allow_ctrl_alt_del(&dir) {
+        eprintln!("Could not let the service send Ctrl+Alt+Del: {err:#}");
+    }
     if let Err(err) = allow_through_firewall(&exe) {
         eprintln!("Could not add a firewall rule, so viewers may not reach the host: {err:#}");
     }
@@ -232,6 +254,9 @@ fn uninstall() -> anyhow::Result<()> {
         }
     }
     unsafe { DeleteService(service.0) }.context("could not remove the service")?;
+    if let Err(err) = restore_ctrl_alt_del(&data_dir()) {
+        eprintln!("Could not put the Ctrl+Alt+Del policy back: {err:#}");
+    }
     let _ = netsh(&[
         "advfirewall",
         "firewall",
@@ -261,6 +286,119 @@ fn print_code() -> anyhow::Result<()> {
             log_file(&data_dir()).display()
         ),
         Err(err) => Err(err).with_context(|| format!("could not read {}", path.display())),
+    }
+}
+
+/// Turns on the policy that lets services send Ctrl+Alt+Del, if it is off,
+/// and notes what it was so `uninstall` can put it back.
+fn allow_ctrl_alt_del(dir: &Path) -> anyhow::Result<()> {
+    let before = read_policy();
+    let wanted = with_services(before);
+    if wanted == before {
+        return Ok(());
+    }
+    let note = before.map_or("none".to_string(), |v| v.to_string());
+    std::fs::write(policy_note(dir), note).context("could not note the old policy")?;
+    write_policy(wanted)
+}
+
+/// Puts the Ctrl+Alt+Del policy back the way it was before `install`, if
+/// `install` changed it.
+fn restore_ctrl_alt_del(dir: &Path) -> anyhow::Result<()> {
+    let Ok(note) = std::fs::read_to_string(policy_note(dir)) else {
+        return Ok(());
+    };
+    let before = note.trim().parse().ok();
+    write_policy(without_services(read_policy(), before))?;
+    let _ = std::fs::remove_file(policy_note(dir));
+    Ok(())
+}
+
+fn policy_note(dir: &Path) -> PathBuf {
+    dir.join("ctrl-alt-del-policy-before.txt")
+}
+
+/// The policy with services allowed.
+fn with_services(value: Option<u32>) -> Option<u32> {
+    Some(value.unwrap_or(0) | POLICY_SERVICES)
+}
+
+/// The policy without what `install` added, keeping any change made since.
+fn without_services(now: Option<u32>, before: Option<u32>) -> Option<u32> {
+    let rest = now.unwrap_or(0) & !POLICY_SERVICES;
+    match before {
+        None if rest == 0 => None,
+        _ => Some(rest | (before.unwrap_or(0) & POLICY_SERVICES)),
+    }
+}
+
+fn read_policy() -> Option<u32> {
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            POLICY_KEY,
+            POLICY_VALUE,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut size),
+        )
+    };
+    (result == ERROR_SUCCESS).then_some(value)
+}
+
+fn write_policy(value: Option<u32>) -> anyhow::Result<()> {
+    let result = unsafe {
+        match value {
+            Some(value) => RegSetKeyValueW(
+                HKEY_LOCAL_MACHINE,
+                POLICY_KEY,
+                POLICY_VALUE,
+                REG_DWORD.0,
+                Some((&raw const value).cast()),
+                size_of::<u32>() as u32,
+            ),
+            None => RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, POLICY_KEY, POLICY_VALUE),
+        }
+    };
+    result
+        .ok()
+        .context("could not change the SoftwareSASGeneration policy")
+}
+
+/// Asks the service to press Ctrl+Alt+Del. For the host it started.
+pub fn request_ctrl_alt_del() -> anyhow::Result<()> {
+    unsafe {
+        let event = OpenEventW(EVENT_MODIFY_STATE, false, CTRL_ALT_DEL_EVENT)
+            .context("could not reach the service")?;
+        let result = SetEvent(event).context("could not signal the service");
+        let _ = CloseHandle(event);
+        result
+    }
+}
+
+/// The event the host signals for Ctrl+Alt+Del. Only SYSTEM may signal it,
+/// so other programs cannot press Ctrl+Alt+Del through the service.
+fn ctrl_alt_del_event() -> anyhow::Result<HANDLE> {
+    unsafe {
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w!("D:P(A;;GA;;;SY)"),
+            1,
+            &mut descriptor,
+            None,
+        )
+        .context("could not build the event's permissions")?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: false.into(),
+        };
+        let event = CreateEventW(Some(&attributes), false, false, CTRL_ALT_DEL_EVENT);
+        LocalFree(Some(HLOCAL(descriptor.0)));
+        event.context("could not make the Ctrl+Alt+Del event")
     }
 }
 
@@ -469,6 +607,7 @@ fn supervise(dir: &Path, host_args: &[String]) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("could not make {}", dir.display()))?;
     protect(dir)?;
     let exe = std::env::current_exe().context("could not find this program's path")?;
+    let ctrl_alt_del = ctrl_alt_del_event()?;
     log(dir, "started");
     let mut helper: Option<Helper> = None;
     let mut last_start: Option<Instant> = None;
@@ -497,7 +636,21 @@ fn supervise(dir: &Path, host_args: &[String]) -> anyhow::Result<()> {
                 Err(err) => log(dir, &format!("could not start the host: {err:#}")),
             }
         }
-        std::thread::sleep(Duration::from_millis(500));
+        // Wait for the host to ask for Ctrl+Alt+Del, for half a second.
+        if unsafe { WaitForSingleObject(ctrl_alt_del, 500) } == WAIT_OBJECT_0 {
+            if read_policy().is_some_and(|v| v & POLICY_SERVICES != 0) {
+                unsafe { SendSAS(false) };
+                log(dir, "sent Ctrl+Alt+Del");
+            } else {
+                log(
+                    dir,
+                    "cannot send Ctrl+Alt+Del: the SoftwareSASGeneration policy does not allow services",
+                );
+            }
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(ctrl_alt_del);
     }
     drop(helper);
     log(dir, "stopped");
@@ -618,6 +771,20 @@ mod tests {
             command_line(exe, &args),
             r#""C:\Program Files\periscope\periscope-host.exe" service run --view-only"#
         );
+    }
+
+    #[test]
+    fn install_allows_services_and_uninstall_puts_the_policy_back() {
+        // Not set before: install sets it, uninstall removes it again.
+        let installed = with_services(None);
+        assert_eq!(installed, Some(1));
+        assert_eq!(without_services(installed, None), None);
+        // Ease of Access was allowed: it stays allowed.
+        let installed = with_services(Some(2));
+        assert_eq!(installed, Some(3));
+        assert_eq!(without_services(installed, Some(2)), Some(2));
+        // Someone allowed Ease of Access after install: that stays.
+        assert_eq!(without_services(Some(3), None), Some(2));
     }
 
     #[test]
