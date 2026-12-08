@@ -1,0 +1,9 @@
+[package]
+name = "periscope-host"
+description = "Runs on the machine being controlled: captures and encodes the screen, and applies input."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+periscope-core.workspace = true

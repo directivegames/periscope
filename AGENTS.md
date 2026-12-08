@@ -1,0 +1,45 @@
+# AGENTS.md
+
+Notes for coding agents working on periscope. Humans: start with [README.md](README.md) and [docs/design.md](docs/design.md).
+
+periscope is a LAN-only remote desktop in Rust for Windows and macOS. The main platform for development is Windows.
+
+## Where things are
+
+- `crates/periscope-core`: the protocol and shared types. No OS or UI code, so it builds and tests anywhere.
+- `crates/periscope-host`: runs on the machine being controlled. Capture, encode, send, inject input.
+- `crates/periscope-viewer`: runs on the machine you sit at. The binary is `periscope`. Discover, receive, decode, draw, send input.
+- [docs/design.md](docs/design.md): the pipeline, the crates we use, and the platform problems we know about.
+
+## Commands
+
+Run all three before saying a change is done:
+
+```powershell
+cargo fmt --all
+```
+
+```powershell
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+```powershell
+cargo test --workspace --locked
+```
+
+## Rules
+
+- **Latency comes first.** No buffering of frames on either end. Frames stay on the GPU where the platform allows it.
+- **Platform code sits behind a trait** in the host and viewer, with one module per OS (`#[cfg(windows)]`, `#[cfg(target_os = "macos")]`). Code above the trait does not use `cfg`.
+- **Logic that can be tested belongs in periscope-core.** OS code stays thin.
+- **Everything on the wire is encrypted**, even on a LAN. Peers must pair before a host accepts input.
+- **Errors:** `anyhow` with `.with_context` saying what failed. Show `format!("{err:#}")` to the user.
+
+## Tests
+
+- Tests live next to the code in `#[cfg(test)] mod tests`.
+- Name tests after the behaviour they check, as a sentence: `lost_frame_requests_a_keyframe`.
+
+## Writing style
+
+Code comments, docs, UI text and commit messages use short, plain sentences. Commit messages are one summary line in sentence case, with no prefix and no trailing period.

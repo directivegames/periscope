@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/periscope-core", "crates/periscope-host", "crates/periscope-viewer"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+periscope-core = { path = "crates/periscope-core" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Dependencies build fast and without debug info: nobody steps through them.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

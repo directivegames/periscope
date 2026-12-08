@@ -1,0 +1,13 @@
+[package]
+name = "periscope-viewer"
+description = "Runs on the machine you sit at: finds hosts, shows their screen and sends input."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "periscope"
+path = "src/main.rs"
+
+[dependencies]
+periscope-core.workspace = true

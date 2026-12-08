@@ -1,0 +1,8 @@
+[package]
+name = "periscope-core"
+description = "Protocol and shared types for periscope. No OS or UI code."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
