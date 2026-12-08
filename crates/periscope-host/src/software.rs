@@ -168,9 +168,14 @@ mod grab {
 }
 
 /// macOS: xcap streams frames from ScreenCaptureKit as RGBA.
+///
+/// xcap's recorder holds a ScreenCaptureKit stream, which may not move
+/// between threads. So it lives on a thread of its own, and the grabber
+/// only talks to that thread over channels.
 #[cfg(not(windows))]
 mod grab {
-    use std::sync::mpsc::{Receiver, RecvTimeoutError};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+    use std::thread;
     use std::time::Duration;
 
     use anyhow::Context;
@@ -186,10 +191,16 @@ mod grab {
         pub height: u32,
     }
 
+    /// What the grabber asks the recorder's thread to do.
+    enum Command {
+        Start(Sender<anyhow::Result<()>>),
+        Stop,
+    }
+
     /// On macOS xcap's recorder is made once and started again for each
     /// viewer.
     pub struct Grabber {
-        recorder: VideoRecorder,
+        commands: Sender<Command>,
         frames: Receiver<xcap::Frame>,
     }
 
@@ -197,25 +208,40 @@ mod grab {
         pub const NAME: &str = "xcap capture";
 
         pub fn open(name: &str) -> anyhow::Result<Self> {
-            let monitor = Monitor::all()
-                .context("could not list screens")?
-                .into_iter()
-                .find(|m| m.name().is_ok_and(|n| n == name))
-                .with_context(|| format!("screen {name} is gone"))?;
-            let (recorder, frames) = monitor
-                .video_recorder_with_options(VideoRecorderOptions::default().fps(60))
-                .context("could not open screen capture")?;
-            Ok(Self { recorder, frames })
+            let (commands, command_rx) = mpsc::channel();
+            let (opened_tx, opened_rx) = mpsc::channel();
+            let name = name.to_string();
+            thread::Builder::new()
+                .name("screen capture".into())
+                .spawn(move || match open_recorder(&name) {
+                    Ok((recorder, frames)) => {
+                        if opened_tx.send(Ok(frames)).is_ok() {
+                            run(&recorder, &command_rx);
+                        }
+                    }
+                    Err(err) => {
+                        let _ = opened_tx.send(Err(err));
+                    }
+                })
+                .context("could not start the screen capture thread")?;
+            let frames = opened_rx
+                .recv()
+                .context("the screen capture thread stopped")??;
+            Ok(Self { commands, frames })
         }
 
         pub fn start(&mut self) -> anyhow::Result<()> {
-            self.recorder
-                .start()
-                .context("could not start screen capture")
+            let (reply, started) = mpsc::channel();
+            self.commands
+                .send(Command::Start(reply))
+                .context("the screen capture thread stopped")?;
+            started
+                .recv()
+                .context("the screen capture thread stopped")?
         }
 
         pub fn stop(&mut self) {
-            let _ = self.recorder.stop();
+            let _ = self.commands.send(Command::Stop);
         }
 
         /// Waits up to `wait` for a new image and puts it in `last`.
@@ -233,6 +259,42 @@ mod grab {
                 Err(RecvTimeoutError::Timeout) => Ok(false),
                 Err(RecvTimeoutError::Disconnected) => anyhow::bail!("screen capture stopped"),
             }
+        }
+    }
+
+    /// Opens xcap's recorder for the screen the OS calls `name`.
+    fn open_recorder(name: &str) -> anyhow::Result<(VideoRecorder, Receiver<xcap::Frame>)> {
+        let monitor = Monitor::all()
+            .context("could not list screens")?
+            .into_iter()
+            .find(|m| m.name().is_ok_and(|n| n == name))
+            .with_context(|| format!("screen {name} is gone"))?;
+        monitor
+            .video_recorder_with_options(VideoRecorderOptions::default().fps(60))
+            .context("could not open screen capture")
+    }
+
+    /// The recorder's thread: does what the grabber asks until the grabber
+    /// is dropped, then drops the recorder here, on its own thread.
+    fn run(recorder: &VideoRecorder, commands: &Receiver<Command>) {
+        let mut running = false;
+        for command in commands {
+            match command {
+                Command::Start(reply) => {
+                    let started = recorder.start().context("could not start screen capture");
+                    running = started.is_ok();
+                    let _ = reply.send(started);
+                }
+                Command::Stop => {
+                    if running {
+                        let _ = recorder.stop();
+                        running = false;
+                    }
+                }
+            }
+        }
+        if running {
+            let _ = recorder.stop();
         }
     }
 
