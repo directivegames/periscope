@@ -5,8 +5,11 @@
 //! H.264 stream and draws it in a window, and sends mouse and keyboard input
 //! back.
 
+mod decode;
 mod discover;
 mod keymap;
+#[cfg(windows)]
+mod mf_decode;
 mod net;
 mod window;
 
@@ -24,6 +27,7 @@ struct Options {
     host: Option<String>,
     code: Option<String>,
     snapshot: Option<PathBuf>,
+    software: bool,
     forget_hosts: bool,
 }
 
@@ -32,6 +36,7 @@ fn parse_args() -> anyhow::Result<Options> {
         host: None,
         code: None,
         snapshot: None,
+        software: false,
         forget_hosts: false,
     };
     let mut args = std::env::args().skip(1);
@@ -42,14 +47,16 @@ fn parse_args() -> anyhow::Result<Options> {
                 options.snapshot = Some(args.next().context("--snapshot needs a file name")?.into())
             }
             "--forget-hosts" => options.forget_hosts = true,
+            "--software" => options.software = true,
             "--help" | "-h" => {
                 println!(
-                    "Usage: periscope [HOST[:PORT]] [--code CODE] [--snapshot FILE.png] [--forget-hosts]"
+                    "Usage: periscope [HOST[:PORT]] [--code CODE] [--snapshot FILE.png] [--software] [--forget-hosts]"
                 );
                 println!();
                 println!("Without HOST, periscope looks for hosts on the LAN, paired ones first.");
                 println!("--code          the pairing code the host shows; asked for when needed");
                 println!("--snapshot      save the first frame to a file and quit, with no window");
+                println!("--software      decode on the CPU, even if the GPU can");
                 println!("--forget-hosts  unpair every host, then quit");
                 std::process::exit(0);
             }
@@ -106,8 +113,8 @@ fn run() -> anyhow::Result<()> {
     );
 
     match options.snapshot {
-        Some(path) => snapshot(&runtime, session, &path),
-        None => window::run(&runtime, session, &name),
+        Some(path) => snapshot(&runtime, session, options.software, &path),
+        None => window::run(&runtime, session, options.software, &name),
     }
 }
 
@@ -116,13 +123,14 @@ fn run() -> anyhow::Result<()> {
 fn snapshot(
     runtime: &tokio::runtime::Runtime,
     session: net::Session,
+    software: bool,
     path: &PathBuf,
 ) -> anyhow::Result<()> {
     let (tx, rx) = std::sync::mpsc::channel();
     let latest = session.latest.clone();
     let stream = {
         let _guard = runtime.enter();
-        session.start(move |event| {
+        session.start(software, move |event| {
             let _ = tx.send(event);
         })
     };
@@ -143,7 +151,7 @@ fn save_frame(latest: &std::sync::Mutex<Option<net::Frame>>, path: &PathBuf) -> 
         .unwrap()
         .take()
         .context("frame went missing")?;
-    let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
+    let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.to_rgba())
         .context("frame has the wrong size")?;
     image
         .save(path)

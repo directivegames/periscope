@@ -6,22 +6,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use openh264::decoder::Decoder;
-use openh264::formats::YUVSource;
 use periscope_core::identity::{Fingerprint, Identity};
 use periscope_core::pairing::{self, Pairing, Role};
 use periscope_core::trust::TrustStore;
 use periscope_core::video::{EncodedFrame, Reassembler};
 use periscope_core::wire::{self, ControlMessage, InputEvent};
+use periscope_core::yuv::Nv12;
 use periscope_core::{ALPN, PROTOCOL_VERSION};
 use tokio::sync::mpsc;
 
 /// A decoded frame, ready to draw.
-pub struct Frame {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
+pub type Frame = Nv12;
 
 /// What the network side tells the window.
 pub enum Event {
@@ -208,8 +203,9 @@ fn peer_fingerprint(conn: &quinn::Connection) -> anyhow::Result<Fingerprint> {
 
 impl Session {
     /// Starts receiving video and sending input. `notify` is called from
-    /// other threads for every [`Event`]. Must run inside the tokio runtime.
-    pub fn start(self, notify: impl Fn(Event) + Send + Sync + 'static) -> Stream {
+    /// other threads for every [`Event`]. With `software`, decodes on the
+    /// CPU even where the GPU could. Must run inside the tokio runtime.
+    pub fn start(self, software: bool, notify: impl Fn(Event) + Send + Sync + 'static) -> Stream {
         let notify = Arc::new(notify);
         let (control, mut control_rx) = mpsc::unbounded_channel::<ControlMessage>();
         let Session {
@@ -252,7 +248,7 @@ impl Session {
         {
             let control = control.clone();
             let notify = notify.clone();
-            std::thread::spawn(move || decode(frames_rx, latest, control, notify));
+            std::thread::spawn(move || decode(frames_rx, latest, control, notify, software));
         }
         {
             let control = control.clone();
@@ -315,38 +311,68 @@ fn decode(
     latest: Arc<Mutex<Option<Frame>>>,
     control: mpsc::UnboundedSender<ControlMessage>,
     notify: Arc<dyn Fn(Event) + Send + Sync>,
+    software: bool,
 ) {
-    let mut decoder = match Decoder::new() {
-        Ok(decoder) => decoder,
+    let mut decoder = match crate::decode::open(software) {
+        Ok((decoder, name)) => {
+            println!("Video: {name}");
+            decoder
+        }
         Err(err) => {
-            notify(Event::Closed(format!(
-                "could not start the H.264 decoder: {err}"
-            )));
+            notify(Event::Closed(format!("could not start a decoder: {err:#}")));
             return;
         }
     };
+    let mut stats = Stats::new();
     for frame in frames {
+        let started = Instant::now();
         match decoder.decode(&frame.data) {
-            Ok(Some(yuv)) => {
-                let (width, height) = yuv.dimensions();
-                let mut rgba = vec![0u8; width * height * 4];
-                yuv.write_rgba8(&mut rgba);
-                *latest.lock().unwrap() = Some(Frame {
-                    width: width as u32,
-                    height: height as u32,
-                    rgba,
-                });
+            Ok(Some(picture)) => {
+                stats.add(started.elapsed(), &picture);
+                *latest.lock().unwrap() = Some(picture);
                 notify(Event::Frame);
             }
             Ok(None) => {}
             Err(err) => {
-                eprintln!("could not decode frame {}: {err}", frame.id);
+                eprintln!("could not decode frame {}: {err:#}", frame.id);
                 let _ = control.send(ControlMessage::RequestKeyframe);
             }
         }
     }
 }
 
+/// Prints frame rate and decode time every few seconds.
+struct Stats {
+    since: Instant,
+    frames: u32,
+    decode: Duration,
+}
+
+impl Stats {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            frames: 0,
+            decode: Duration::ZERO,
+        }
+    }
+
+    fn add(&mut self, decode: Duration, picture: &Frame) {
+        self.frames += 1;
+        self.decode += decode;
+        let elapsed = self.since.elapsed();
+        if elapsed >= Duration::from_secs(5) {
+            println!(
+                "{}x{}: {:.1} fps, decode {:.1} ms",
+                picture.width,
+                picture.height,
+                self.frames as f64 / elapsed.as_secs_f64(),
+                self.decode.as_secs_f64() * 1000.0 / self.frames as f64,
+            );
+            *self = Self::new();
+        }
+    }
+}
 async fn read_message(recv: &mut quinn::RecvStream) -> anyhow::Result<ControlMessage> {
     let mut len = [0u8; 4];
     recv.read_exact(&mut len).await?;

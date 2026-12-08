@@ -15,13 +15,14 @@ viewer: input --------> QUIC control stream ----------> host: inject input
 
 | Part | Windows | macOS | Crates |
 |---|---|---|---|
-| Capture | DXGI Desktop Duplication | ScreenCaptureKit (macOS 12.3+) | `xcap`'s video recorder covers both. Step 3 may go to the OS APIs for GPU frames. |
-| Encode | Media Foundation, or NVENC / QSV / AMF | VideoToolbox, low-latency mode | `openh264` first (software, both); then `videotoolbox` and `windows` (`IMFTransform`) |
+| Capture | DXGI Desktop Duplication, through `windows` | ScreenCaptureKit (macOS 12.3+), through `xcap` | On Windows the host duplicates the screen itself, to keep frames on the GPU. `xcap` is the software path. |
+| Encode | Media Foundation hardware encoders (NVENC, Quick Sync, AMF), fed by the D3D11 video processor | VideoToolbox, low-latency mode (not done yet) | `windows` (`IMFTransform`); `openh264` everywhere else |
 | Transport | | | `quinn`: datagrams for video, a reliable stream for control |
 | Discovery | | | `mdns-sd`, service `_periscope._udp.local.` |
 | Input | `SendInput` | `CGEvent` | `enigo`, or the OS APIs directly |
 | Clipboard | | | `arboard` |
-| Viewer window | | | `winit` + `wgpu` |
+| Decode | Media Foundation's H.264 decoder with DXVA | VideoToolbox (not done yet) | `windows`; `openh264` everywhere else |
+| Viewer window | | | `winit` + `wgpu`; NV12 to colour in the shader |
 | Pairing | | | QUIC TLS with a self-signed certificate per machine on both sides, a six-digit code through SPAKE2 (`spake2`), then both fingerprints are kept. See "Pairing" below. |
 
 ## The wire
@@ -29,6 +30,8 @@ viewer: input --------> QUIC control stream ----------> host: inject input
 - **Control stream:** one QUIC bidirectional stream, opened by the viewer. Each message is a `u32` length and a small binary message (`periscope_core::wire`). The viewer sends `Hello`; the host answers `Welcome`, `NeedPairing` (then `Pake` and `Proof` go each way) or `Rejected`. After that the viewer sends `Input` and `RequestKeyframe`.
 - **Video:** QUIC datagrams. Each encoded frame is cut into chunks with a 9-byte header: frame id, chunk index, chunk count, keyframe flag (`periscope_core::video`). The viewer drops a frame with a missing chunk, asks for a keyframe, and skips frames until one arrives.
 - **Mouse positions** are fractions of the host screen, so the host can scale the video without breaking input.
+- **Colour:** H.264 carries YUV. Both ends use BT.601 with limited range, which is what OpenH264 does; the host's video processor is set to match (`periscope_core::yuv`).
+- **Profile:** the hardware encoder makes H.264 Baseline, because OpenH264 decodes only that. Any host works with any viewer.
 - **Keys** are USB HID usage codes, by position. `periscope_core::keys` maps them to Windows virtual keys and macOS key codes.
 
 ## Pairing
@@ -68,7 +71,7 @@ The mDNS announcement carries the host's fingerprint, so the viewer can list pai
 
 1. **Done.** End to end with the simple parts: `xcap`, `openh264`, `quinn`, `winit` + `wgpu`, `enigo`, `mdns-sd`. See "Step 1 results" below.
 2. **Done.** Pairing and certificate pinning. See "Pairing" above and "Step 2 results" below.
-3. Hardware encode and decode, and a GPU-only frame path.
+3. Hardware encode and decode, and a GPU-only frame path. **Done on Windows**, see "Step 3 results" below. Left: VideoToolbox on macOS, and drawing the decoded texture without copying it to memory.
 4. Clipboard, several monitors, cursor channel.
 5. Running as a service: secure desktop on Windows, login screen on macOS.
 
@@ -98,6 +101,33 @@ Found and fixed on the way:
 
 - A second session on a still screen got no frame: DXGI sends nothing while nothing changes, and each session started without a frame. The capture now keeps its last frame across sessions.
 - A viewer that quit mid-handshake held the host for 30 seconds, until QUIC timed out, and the next viewer could not connect. The viewer now closes the connection properly when it fails or quits, and the host gives up on a handshake after two minutes.
+
+## Step 3 results
+
+On Windows the host now keeps each frame on the GPU: DXGI Desktop Duplication copies the screen into a texture, the D3D11 video processor scales it and makes NV12, and a Media Foundation hardware encoder reads that texture (`periscope-host/src/gpu`). The viewer decodes with Media Foundation and DXVA, copies the NV12 picture to memory once, and turns it into colour in its shader (`periscope-viewer/src/mf_decode.rs`). Both fall back to the software path if the GPU path does not start, and `--software` forces it.
+
+Measured on one Windows laptop (RTX 3070, which drives the screen), host and viewer on the same machine, a 3840x2160 screen showing the viewer's own window, so it changes every frame:
+
+| Host | Viewer | Size | Frames per second | Encode | Decode |
+|---|---|---|---|---|---|
+| GPU | GPU | 3840x2160 | 59-60 | 9 ms | 9.4 ms |
+| GPU | software | 3840x2160 | 59 | 11-14 ms | 12-14 ms |
+| GPU | GPU | 1920x1080 | 60 | 4-6 ms | 3.5 ms |
+| GPU | software | 1920x1080 | 59 | 4-6 ms | 3.5 ms |
+| software | software | 1920x1080 | 29-32 | 30 ms | 2.4 ms |
+
+"Encode" is from having the screen image to having the H.264 bytes; "decode" includes copying the picture to memory.
+
+- The GPU path sends 4K at full frame rate. Software managed 1080p at 30.
+- On this CPU, OpenH264 decodes about as fast as the GPU at 1080p. The GPU's time is mostly the copy back to memory. Drawing the decoded texture directly (a texture shared between D3D11 and wgpu) would remove it; not done yet.
+- All four pairs of GPU and software host and viewer interoperate, and their snapshots match.
+
+Found on the way:
+
+- Windows' H.264 decoder holds about ten frames back unless `MF_LOW_LATENCY` is set on it. Its low-latency codec setting wants a `VT_UI4`, not a `VT_BOOL`.
+- NVIDIA's encoder refuses a B-frame count, but Baseline has none anyway.
+
+Not checked yet: a laptop where the built-in GPU drives the screen (Intel Quick Sync), AMD, the lock screen and display mode changes during a session, two separate machines, and macOS at all.
 
 ## References
 

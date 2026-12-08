@@ -4,7 +4,7 @@ A remote desktop for your local network, written in Rust. It runs on Windows and
 
 Run `periscope-host` on the machine you want to control and `periscope` on the machine you sit at. The viewer finds hosts on the LAN by itself; there is no account, cloud relay or port forwarding.
 
-**Status:** early prototype (step 2 of [the plan](docs/design.md#order-of-work)). It works end to end, but see the limits below.
+**Status:** early prototype (step 3 of [the plan](docs/design.md#order-of-work)). It works end to end, but see the limits below.
 
 ## Use it
 
@@ -33,7 +33,8 @@ The first time a viewer connects to a host, it asks for the code the host prints
 Host options:
 
 - `--view-only`: show the screen but ignore the viewer's mouse and keyboard.
-- `--max-width PIXELS`: shrink the screen to at most this width before encoding. The default is 1920, so a 4K screen is sent at 1920x1080.
+- `--max-width PIXELS`: shrink the screen to at most this width before encoding. By default the screen is sent at full size on Windows with a hardware encoder, and at most 1920 wide in software.
+- `--software`: capture and encode on the CPU even if the GPU could. Slower; for comparing, or if the GPU path misbehaves.
 - `--port PORT`: listen on another UDP port. The default is 47800.
 - `--forget-viewers`: unpair every viewer, then quit.
 
@@ -41,11 +42,12 @@ Viewer options:
 
 - `--code CODE`: the pairing code, when the viewer has not paired with the host yet. Without it, the viewer asks.
 - `--snapshot FILE.png`: save the first frame and quit, with no window.
+- `--software`: decode on the CPU even if the GPU could.
 - `--forget-hosts`: unpair every host, then quit.
 
 ## Limits
 
-- Video is encoded in software. Expect about 30 frames per second at 1920x1080 and blurry small text on high-resolution screens.
+- On Windows the screen is captured and encoded on the GPU (NVIDIA, Intel or AMD), and a 4K screen runs at 60 frames per second. The host prints which encoder it uses. Without a hardware encoder, and on macOS for now, video is encoded in software: about 30 frames per second at 1920x1080, with blurry small text on high-resolution screens.
 - Only the primary monitor is shared. The host's cursor is not drawn into the video; the viewer shows its own.
 - Keys are sent by position, so Ctrl stays Ctrl between Windows and macOS. Clipboard sharing is not done.
 - macOS: the host needs Screen Recording and Accessibility permission, in System Settings > Privacy & Security.
@@ -57,6 +59,6 @@ Viewer options:
 cargo build --workspace --release
 ```
 
-Installing [NASM](https://www.nasm.us/) before building makes the H.264 encoder faster: without it, OpenH264 quietly builds without its assembly code.
+Installing [NASM](https://www.nasm.us/) before building makes the software H.264 encoder faster: without it, OpenH264 quietly builds without its assembly code.
 
 See [docs/design.md](docs/design.md) for how it works and [AGENTS.md](AGENTS.md) for the rules the code follows.

@@ -1,7 +1,7 @@
 //! H.264 encoding in software with OpenH264.
 //!
-//! Slow at high resolutions, but the same on both platforms. Hardware
-//! encoders (VideoToolbox, Media Foundation) replace it in step 3.
+//! Slow at high resolutions, but the same on both platforms. The fallback
+//! where the GPU path (`gpu`) does not work, and what macOS uses for now.
 
 use anyhow::Context;
 use openh264::OpenH264API;

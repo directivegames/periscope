@@ -17,14 +17,19 @@ use crate::keymap;
 use crate::net::{Event, Frame, Session, Stream};
 
 /// Opens the window and runs until it closes or the host goes away.
-pub fn run(runtime: &tokio::runtime::Runtime, session: Session, name: &str) -> anyhow::Result<()> {
+pub fn run(
+    runtime: &tokio::runtime::Runtime,
+    session: Session,
+    software: bool,
+    name: &str,
+) -> anyhow::Result<()> {
     let event_loop = EventLoop::<Event>::with_user_event().build()?;
     let proxy: Mutex<EventLoopProxy<Event>> = Mutex::new(event_loop.create_proxy());
     let host_size = (session.width, session.height);
     let latest = session.latest.clone();
     let stream = {
         let _guard = runtime.enter();
-        session.start(move |event| {
+        session.start(software, move |event| {
             let _ = proxy.lock().unwrap().send_event(event);
         })
     };
@@ -175,8 +180,8 @@ impl ApplicationHandler<Event> for App {
     }
 }
 
-/// The wgpu state: one texture holding the host's screen, drawn letterboxed
-/// to keep its shape.
+/// The wgpu state: the host's screen as two NV12 planes, turned into colour
+/// by the shader and drawn letterboxed to keep its shape.
 struct Gfx {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -188,15 +193,17 @@ struct Gfx {
 }
 
 struct Screen {
-    texture: wgpu::Texture,
+    luma: wgpu::Texture,
+    chroma: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     width: u32,
     height: u32,
 }
 
 const SHADER: &str = r#"
-@group(0) @binding(0) var screen: texture_2d<f32>;
-@group(0) @binding(1) var screen_sampler: sampler;
+@group(0) @binding(0) var luma: texture_2d<f32>;
+@group(0) @binding(1) var chroma: texture_2d<f32>;
+@group(0) @binding(2) var screen_sampler: sampler;
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -215,7 +222,15 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOut {
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    return textureSample(screen, screen_sampler, in.uv);
+    // BT.601 with limited range, as both ends use: see periscope_core::yuv.
+    let y = (textureSample(luma, screen_sampler, in.uv).r - 16.0 / 255.0) * 1.164384;
+    let c = textureSample(chroma, screen_sampler, in.uv).rg - vec2<f32>(128.0 / 255.0);
+    let rgb = vec3<f32>(
+        y + 1.596027 * c.y,
+        y - 0.391762 * c.x - 0.812968 * c.y,
+        y + 2.017232 * c.x,
+    );
+    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 "#;
 
@@ -238,12 +253,13 @@ impl Gfx {
             .context("could not open the graphics device")?;
 
         let caps = surface.get_capabilities(&adapter);
-        // The frames are sRGB, so an sRGB surface shows them unchanged.
+        // The shader gives sRGB-encoded colour, as video carries it, so the
+        // surface must not encode it again.
         let format = caps
             .formats
             .iter()
             .copied()
-            .find(|f| f.remove_srgb_suffix() != *f)
+            .find(|f| f.remove_srgb_suffix() == *f)
             .unwrap_or(caps.formats[0]);
         // Mailbox shows the newest frame without waiting for vsync to drain a queue.
         let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
@@ -315,65 +331,99 @@ impl Gfx {
     }
 
     fn upload(&mut self, frame: &Frame) {
+        let (cw, ch) = Frame::chroma_size(frame.width, frame.height);
         if self
             .screen
             .as_ref()
             .is_none_or(|s| s.width != frame.width || s.height != frame.height)
         {
-            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("screen"),
-                size: wgpu::Extent3d {
-                    width: frame.width,
-                    height: frame.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            let view = texture.create_view(&Default::default());
+            let luma = self.plane(
+                "luma",
+                frame.width,
+                frame.height,
+                wgpu::TextureFormat::R8Unorm,
+            );
+            let chroma = self.plane("chroma", cw, ch, wgpu::TextureFormat::Rg8Unorm);
+            let luma_view = luma.create_view(&Default::default());
+            let chroma_view = chroma.create_view(&Default::default());
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("screen"),
                 layout: &self.pipeline.get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
+                        resource: wgpu::BindingResource::TextureView(&luma_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&chroma_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
                         resource: wgpu::BindingResource::Sampler(&self.sampler),
                     },
                 ],
             });
             self.screen = Some(Screen {
-                texture,
+                luma,
+                chroma,
                 bind_group,
                 width: frame.width,
                 height: frame.height,
             });
         }
         let screen = self.screen.as_ref().expect("set above");
+        self.write_plane(&screen.luma, &frame.y, frame.width, frame.height, 1);
+        self.write_plane(&screen.chroma, &frame.uv, cw, ch, 2);
+    }
+
+    fn plane(
+        &self,
+        label: &str,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    }
+
+    fn write_plane(
+        &self,
+        texture: &wgpu::Texture,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        bytes_per_texel: u32,
+    ) {
         self.queue.write_texture(
-            screen.texture.as_image_copy(),
-            &frame.rgba,
+            texture.as_image_copy(),
+            data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(frame.width * 4),
-                rows_per_image: Some(frame.height),
+                bytes_per_row: Some(width * bytes_per_texel),
+                rows_per_image: Some(height),
             },
             wgpu::Extent3d {
-                width: frame.width,
-                height: frame.height,
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
         );
     }
-
     /// Where the host's screen sits in the window: as large as fits, centred.
     fn screen_rect(&self) -> Option<(f32, f32, f32, f32)> {
         let screen = self.screen.as_ref()?;

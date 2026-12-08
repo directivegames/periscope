@@ -1,8 +1,23 @@
-//! Shrinks RGBA frames before encoding.
+//! Shrinks frames before encoding.
 //!
-//! Software H.264 cannot keep up with a 4K screen, so the host encodes a
+//! Software H.264 cannot keep up with a 4K screen, so the host may encode a
 //! smaller copy. The viewer sends mouse positions as fractions of the screen,
 //! so input still lands in the right place.
+
+/// The size to encode a `width` by `height` screen at: no wider than
+/// `max_width` (if given), the same shape, and even on both sides, which
+/// H.264 with half-size chroma needs. The GPU scales to any size, so this
+/// need not be a whole fraction of the screen.
+pub fn fit_width(width: u32, height: u32, max_width: Option<u32>) -> (u32, u32) {
+    let (w, h) = match max_width {
+        Some(max) if width > max && max > 0 => {
+            let h = (height as u64 * max as u64 + width as u64 / 2) / width as u64;
+            (max, h as u32)
+        }
+        _ => (width, height),
+    };
+    ((w & !1).max(2), (h & !1).max(2))
+}
 
 /// The whole-number factor that brings `width` down to `max_width` or less.
 pub fn factor_for(width: u32, max_width: u32) -> u32 {
@@ -39,6 +54,16 @@ pub fn downscale_rgba(src: &[u8], width: u32, height: u32, factor: u32) -> (Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_width_keeps_the_shape_and_even_sides() {
+        assert_eq!(fit_width(3840, 2160, None), (3840, 2160));
+        assert_eq!(fit_width(3840, 2160, Some(1920)), (1920, 1080));
+        assert_eq!(fit_width(2560, 1600, Some(1920)), (1920, 1200));
+        assert_eq!(fit_width(1366, 768, Some(1920)), (1366, 768));
+        assert_eq!(fit_width(1025, 767, None), (1024, 766));
+        assert_eq!(fit_width(3000, 2001, Some(1001)), (1000, 668));
+    }
 
     #[test]
     fn factor_brings_the_width_within_the_limit() {

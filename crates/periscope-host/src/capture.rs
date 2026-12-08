@@ -1,135 +1,146 @@
-//! Captures the primary screen and sends it to the viewer.
+//! Captures the primary screen, encodes it and sends it to the viewer.
 //!
-//! xcap streams frames from DXGI Desktop Duplication on Windows and from
-//! ScreenCaptureKit on macOS. Frames come as RGBA in CPU memory, which is
-//! fine for this first version; a GPU-only path comes with hardware encoding.
+//! Two ways to get encoded frames, behind [`Source`]:
+//!
+//! - On Windows, `gpu`: the frame stays on the GPU from capture to a
+//!   hardware H.264 encoder. Fast enough for a 4K screen at full size.
+//! - Everywhere, `software`: xcap copies frames to the CPU and OpenH264
+//!   encodes them. The fallback, and what macOS uses for now.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use periscope_core::scale;
 use periscope_core::video::{EncodedFrame, packetize};
-use xcap::{Monitor, VideoRecorder, VideoRecorderOptions};
 
-use crate::encode::H264;
-
-/// A screen recorder that lives as long as the host, not one session.
-/// On Windows, xcap's recorder keeps its desktop duplication after `stop`,
-/// and a second duplication of the same screen in one process fails.
-pub struct Capture {
-    recorder: VideoRecorder,
-    frames: Receiver<xcap::Frame>,
-    /// The newest frame, kept across sessions: a still screen sends no new
-    /// frames, and a new viewer still needs one.
-    last: Option<xcap::Frame>,
+/// One encoded frame and what it cost.
+pub struct Encoded {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
     pub width: u32,
     pub height: u32,
+    /// From having the screen image to having the H.264 bytes.
+    pub took: Duration,
+}
+
+/// Where encoded frames come from.
+pub trait Source: Send {
+    /// Says which capture and encoder this is, for the log.
+    fn describe(&self) -> String;
+
+    /// The screen's size in pixels.
+    fn screen_size(&self) -> (u32, u32);
+
+    /// Called when a viewer's video starts and stops.
+    fn start(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn stop(&mut self) {}
+
+    /// Waits up to `wait` for the screen to change and encodes it. If
+    /// `want_keyframe` is set, clears it and encodes the latest image as a
+    /// keyframe even if nothing changed. Returns no frames when there is
+    /// nothing to send. An error means the source is broken.
+    fn next(&mut self, want_keyframe: &AtomicBool, wait: Duration) -> anyhow::Result<Vec<Encoded>>;
+}
+
+/// How the host should capture and encode.
+#[derive(Clone, Copy)]
+pub struct Settings {
+    /// Use xcap and OpenH264 even where the GPU path works.
+    pub software: bool,
+    /// Shrink the screen to this width before encoding. `None` means the
+    /// default: full size on the GPU path, 1920 in software.
+    pub max_width: Option<u32>,
+}
+
+/// The software path's default width: OpenH264 manages about 30 fps at 1080p.
+const SOFTWARE_MAX_WIDTH: u32 = 1920;
+
+/// A screen source that lives as long as the host, not one session.
+/// On Windows only one desktop duplication of a screen may exist per
+/// process, so the source is opened once and reused for each viewer.
+pub struct Capture {
+    source: Box<dyn Source>,
 }
 
 impl Capture {
-    /// Opens the primary monitor. On macOS this is when the system asks for
-    /// Screen Recording permission.
-    pub fn open() -> anyhow::Result<Self> {
-        let monitors = Monitor::all().context("could not list monitors")?;
-        let primary = monitors
-            .iter()
-            .position(|m| m.is_primary().unwrap_or(false))
-            .unwrap_or(0);
-        let monitor = monitors
-            .into_iter()
-            .nth(primary)
-            .context("no monitor found")?;
-        let (recorder, frames) = monitor
-            .video_recorder_with_options(VideoRecorderOptions::default().fps(60))
-            .context("could not open screen capture")?;
-        Ok(Self {
-            recorder,
-            frames,
-            last: None,
-            width: monitor.width()?,
-            height: monitor.height()?,
-        })
+    /// Opens the primary monitor, on the GPU path if it works here. On
+    /// macOS this is when the system asks for Screen Recording permission.
+    pub fn open(settings: Settings) -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        if !settings.software {
+            match crate::gpu::GpuSource::open(settings.max_width) {
+                Ok(source) => return Ok(Self::with(Box::new(source))),
+                Err(err) => {
+                    println!("The GPU path does not work here, so encoding in software: {err:#}")
+                }
+            }
+        }
+        let max_width = settings.max_width.unwrap_or(SOFTWARE_MAX_WIDTH);
+        let source = crate::software::SoftwareSource::open(max_width)?;
+        Ok(Self::with(Box::new(source)))
+    }
+
+    fn with(source: Box<dyn Source>) -> Self {
+        println!("Video: {}", source.describe());
+        Self { source }
+    }
+
+    pub fn screen_size(&self) -> (u32, u32) {
+        self.source.screen_size()
     }
 
     /// Captures, encodes and sends until `stop` is set or the connection
-    /// closes. Runs on its own thread: encoding is slow, blocking work.
-    /// An error means the capture is broken and must be opened again.
+    /// closes. Runs on its own thread: it blocks. An error means the
+    /// capture is broken and must be opened again.
     pub fn stream(
         &mut self,
         conn: &quinn::Connection,
-        max_width: u32,
         want_keyframe: &AtomicBool,
         stop: &AtomicBool,
     ) -> anyhow::Result<()> {
-        self.recorder
-            .start()
-            .context("could not start screen capture")?;
-        let result = self.stream_started(conn, max_width, want_keyframe, stop);
-        let _ = self.recorder.stop();
+        self.source.start()?;
+        let result = self.stream_started(conn, want_keyframe, stop);
+        self.source.stop();
         result
     }
 
     fn stream_started(
         &mut self,
         conn: &quinn::Connection,
-        max_width: u32,
         want_keyframe: &AtomicBool,
         stop: &AtomicBool,
     ) -> anyhow::Result<()> {
-        let mut encoder: Option<H264> = None;
         let mut id = 0u32;
         let mut stats = Stats::new();
 
         while !stop.load(Ordering::Relaxed) {
             // The desktop sends no frames while nothing changes, so wake now
-            // and then to answer keyframe requests with the last frame.
-            let fresh = match self.frames.recv_timeout(Duration::from_millis(100)) {
-                Ok(frame) => {
-                    self.last = Some(frame);
-                    true
+            // and then to answer keyframe requests and to see `stop`.
+            let frames = self
+                .source
+                .next(want_keyframe, Duration::from_millis(100))?;
+            for frame in frames {
+                let encoded = EncodedFrame {
+                    id,
+                    keyframe: frame.keyframe,
+                    data: frame.data,
+                };
+                let max = conn
+                    .max_datagram_size()
+                    .context("the viewer does not accept datagrams")?;
+                for datagram in packetize(&encoded, max)? {
+                    match conn.send_datagram(datagram.into()) {
+                        Ok(()) => {}
+                        Err(quinn::SendDatagramError::ConnectionLost(_)) => return Ok(()),
+                        Err(err) => return Err(err.into()),
+                    }
                 }
-                Err(RecvTimeoutError::Timeout) => false,
-                Err(RecvTimeoutError::Disconnected) => anyhow::bail!("screen capture stopped"),
-            };
-            let force_keyframe = want_keyframe.swap(false, Ordering::Relaxed);
-            if !fresh && !force_keyframe {
-                continue;
+                stats.add(frame.took, encoded.data.len(), frame.width, frame.height);
+                id = id.wrapping_add(1);
             }
-            let Some(frame) = &self.last else { continue };
-
-            let started = Instant::now();
-            let factor = scale::factor_for(frame.width, max_width);
-            let scaled;
-            let (pixels, width, height) = if factor > 1 {
-                scaled = scale::downscale_rgba(&frame.raw, frame.width, frame.height, factor);
-                (&scaled.0, scaled.1, scaled.2)
-            } else {
-                (&frame.raw, frame.width, frame.height)
-            };
-            if encoder.as_ref().is_none_or(|e| !e.fits(width, height)) {
-                encoder = Some(H264::new(width, height)?);
-            }
-            let encoder = encoder.as_mut().expect("set above");
-            let (data, keyframe) = encoder.encode(pixels, width, force_keyframe)?;
-            if data.is_empty() {
-                continue;
-            }
-            let encoded = EncodedFrame { id, keyframe, data };
-            let max = conn
-                .max_datagram_size()
-                .context("the viewer does not accept datagrams")?;
-            for datagram in packetize(&encoded, max)? {
-                match conn.send_datagram(datagram.into()) {
-                    Ok(()) => {}
-                    Err(quinn::SendDatagramError::ConnectionLost(_)) => return Ok(()),
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            stats.add(started.elapsed(), encoded.data.len(), width, height);
-            id = id.wrapping_add(1);
         }
         Ok(())
     }
@@ -140,23 +151,20 @@ impl Capture {
 pub fn spawn(
     mut capture: Capture,
     conn: quinn::Connection,
-    max_width: u32,
     want_keyframe: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<Option<Capture>> {
-    std::thread::spawn(
-        move || match capture.stream(&conn, max_width, &want_keyframe, &stop) {
-            Ok(()) => Some(capture),
-            Err(err) => {
-                eprintln!("video stopped: {err:#}");
-                conn.close(1u32.into(), format!("video stopped: {err:#}").as_bytes());
-                None
-            }
-        },
-    )
+    std::thread::spawn(move || match capture.stream(&conn, &want_keyframe, &stop) {
+        Ok(()) => Some(capture),
+        Err(err) => {
+            eprintln!("video stopped: {err:#}");
+            conn.close(1u32.into(), format!("video stopped: {err:#}").as_bytes());
+            None
+        }
+    })
 }
 
-/// Prints frame rate, scale-and-encode time and bitrate every few seconds.
+/// Prints frame rate, encode time and bitrate every few seconds.
 struct Stats {
     since: Instant,
     frames: u32,

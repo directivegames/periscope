@@ -5,6 +5,7 @@
 //! the key table and the names used for discovery. It has no OS or UI code,
 //! so it can be tested anywhere.
 
+pub mod h264;
 pub mod identity;
 pub mod keys;
 pub mod pairing;
@@ -12,6 +13,7 @@ pub mod scale;
 pub mod trust;
 pub mod video;
 pub mod wire;
+pub mod yuv;
 
 /// Bumped whenever a message changes in a way an older peer cannot read.
 pub const PROTOCOL_VERSION: u32 = 2;

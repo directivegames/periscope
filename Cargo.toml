@@ -25,6 +25,19 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "
 wgpu = "31.0.1"
 winit = "0.30.13"
 xcap = "0.9.11"
+# The same version wgpu and xcap use, so it builds once.
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }
+windows-core = "0.62.2"
 
 [profile.release]
 lto = "thin"

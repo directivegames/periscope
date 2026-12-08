@@ -8,7 +8,10 @@
 
 mod capture;
 mod encode;
+#[cfg(windows)]
+mod gpu;
 mod input;
+mod software;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -31,7 +34,7 @@ const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12
 struct Options {
     port: u16,
     view_only: bool,
-    max_width: u32,
+    video: capture::Settings,
     forget_viewers: bool,
 }
 
@@ -48,7 +51,10 @@ fn parse_args() -> anyhow::Result<Options> {
     let mut options = Options {
         port: DEFAULT_PORT,
         view_only: false,
-        max_width: 1920,
+        video: capture::Settings {
+            software: false,
+            max_width: None,
+        },
         forget_viewers: false,
     };
     let mut args = std::env::args().skip(1);
@@ -59,22 +65,27 @@ fn parse_args() -> anyhow::Result<Options> {
                 options.port = port.parse().with_context(|| format!("bad port {port}"))?;
             }
             "--view-only" => options.view_only = true,
+            "--software" => options.video.software = true,
             "--forget-viewers" => options.forget_viewers = true,
             "--max-width" => {
                 let width = args.next().context("--max-width needs a number")?;
-                options.max_width = width
-                    .parse()
-                    .with_context(|| format!("bad width {width}"))?;
+                options.video.max_width = Some(
+                    width
+                        .parse()
+                        .with_context(|| format!("bad width {width}"))?,
+                );
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: periscope-host [--port PORT] [--view-only] [--max-width PIXELS] [--forget-viewers]"
+                    "Usage: periscope-host [--port PORT] [--view-only] [--max-width PIXELS] [--software] [--forget-viewers]"
                 );
                 println!();
                 println!("--view-only       ignore mouse and keyboard input from the viewer");
                 println!(
-                    "--max-width       shrink the screen to at most this width before encoding (default 1920)"
+                    "--max-width       shrink the screen to at most this width before encoding"
                 );
+                println!("                  (default: full size on the GPU, 1920 in software)");
+                println!("--software        capture and encode on the CPU, even if the GPU can");
                 println!("--forget-viewers  unpair every viewer, then quit");
                 std::process::exit(0);
             }
@@ -116,7 +127,7 @@ async fn run() -> anyhow::Result<()> {
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, options.port)),
     )
     .with_context(|| format!("could not listen on UDP port {}", options.port))?;
-    let mut capture = Some(capture::Capture::open()?);
+    let mut capture = Some(capture::Capture::open(options.video)?);
     let _mdns = announce(options.port, host.fingerprint)?;
 
     println!(
@@ -308,21 +319,15 @@ async fn serve(
     // A broken capture (the display changed, say) is opened again.
     let open = match capture.take() {
         Some(open) => open,
-        None => capture::Capture::open()?,
+        None => capture::Capture::open(options.video)?,
     };
-    let (width, height) = (open.width, open.height);
+    let (width, height) = open.screen_size();
     send.write_all(&ControlMessage::Welcome { width, height }.encode())
         .await?;
 
     let want_keyframe = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
-    let video = capture::spawn(
-        open,
-        conn.clone(),
-        options.max_width,
-        want_keyframe.clone(),
-        stop.clone(),
-    );
+    let video = capture::spawn(open, conn.clone(), want_keyframe.clone(), stop.clone());
     let input = (!options.view_only).then(input::spawn);
 
     let result = loop {
