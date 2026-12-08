@@ -1,0 +1,71 @@
+//! Shrinks RGBA frames before encoding.
+//!
+//! Software H.264 cannot keep up with a 4K screen, so the host encodes a
+//! smaller copy. The viewer sends mouse positions as fractions of the screen,
+//! so input still lands in the right place.
+
+/// The whole-number factor that brings `width` down to `max_width` or less.
+pub fn factor_for(width: u32, max_width: u32) -> u32 {
+    width.div_ceil(max_width.max(1)).max(1)
+}
+
+/// Averages each `factor` by `factor` block of pixels into one. Pixels past
+/// the last whole block on the right and bottom are dropped.
+pub fn downscale_rgba(src: &[u8], width: u32, height: u32, factor: u32) -> (Vec<u8>, u32, u32) {
+    let (w, h, f) = (width as usize, height as usize, factor.max(1) as usize);
+    let (ow, oh) = (w / f, h / f);
+    let mut out = vec![0u8; ow * oh * 4];
+    let mut sums = vec![0u32; ow * 4];
+    let area = (f * f) as u32;
+    for oy in 0..oh {
+        sums.fill(0);
+        for row in src[oy * f * w * 4..(oy * f + f) * w * 4].chunks_exact(w * 4) {
+            for (ox, block) in row[..ow * f * 4].chunks_exact(f * 4).enumerate() {
+                for pixel in block.as_chunks::<4>().0 {
+                    for (sum, &value) in sums[ox * 4..ox * 4 + 4].iter_mut().zip(pixel) {
+                        *sum += value as u32;
+                    }
+                }
+            }
+        }
+        let out_row = &mut out[oy * ow * 4..(oy + 1) * ow * 4];
+        for (o, s) in out_row.iter_mut().zip(&sums) {
+            *o = ((s + area / 2) / area) as u8;
+        }
+    }
+    (out, ow as u32, oh as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn factor_brings_the_width_within_the_limit() {
+        assert_eq!(factor_for(3840, 1920), 2);
+        assert_eq!(factor_for(2560, 1920), 2);
+        assert_eq!(factor_for(1920, 1920), 1);
+        assert_eq!(factor_for(1280, 1920), 1);
+        assert_eq!(factor_for(5120, 1920), 3);
+    }
+
+    #[test]
+    fn each_block_becomes_its_average() {
+        // 4x2 pixels: a black-and-white block, then a solid red block.
+        let black = [0, 0, 0, 255];
+        let white = [255, 255, 255, 255];
+        let red = [200, 0, 0, 255];
+        let rows = [[black, white, red, red], [white, black, red, red]];
+        let src: Vec<u8> = rows.iter().flatten().flatten().copied().collect();
+        let (out, w, h) = downscale_rgba(&src, 4, 2, 2);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(out, [128, 128, 128, 255, 200, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_factor_of_one_copies_the_frame() {
+        let src: Vec<u8> = (0..3 * 2 * 4).map(|i| i as u8).collect();
+        let (out, w, h) = downscale_rgba(&src, 3, 2, 1);
+        assert_eq!((out, w, h), (src, 3, 2));
+    }
+}

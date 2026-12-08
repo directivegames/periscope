@@ -6,9 +6,9 @@ periscope is a LAN-only remote desktop in Rust for Windows and macOS. The main p
 
 ## Where things are
 
-- `crates/periscope-core`: the protocol and shared types. No OS or UI code, so it builds and tests anywhere.
-- `crates/periscope-host`: runs on the machine being controlled. Capture, encode, send, inject input.
-- `crates/periscope-viewer`: runs on the machine you sit at. The binary is `periscope`. Discover, receive, decode, draw, send input.
+- `crates/periscope-core`: what both ends agree on, with no OS or UI code: `wire` (control messages), `video` (frames to datagrams and back), `keys` (HID usage to OS key codes), `scale` (shrinking frames).
+- `crates/periscope-host`: runs on the machine being controlled. `capture` (xcap, and the send loop), `encode` (OpenH264), `input` (enigo), and `main` (QUIC, mDNS, the session).
+- `crates/periscope-viewer`: runs on the machine you sit at. The binary is `periscope`. `discover` (mDNS), `net` (QUIC, decoding), `window` (winit and wgpu, input events), `keymap` (winit keys to HID usage).
 - [docs/design.md](docs/design.md): the pipeline, the crates we use, and the platform problems we know about.
 
 ## Commands
@@ -29,6 +29,7 @@ cargo test --workspace --locked
 
 ## Rules
 
+- **Test on one machine** with the host's `--view-only` and the viewer's `--snapshot FILE.png`: that checks capture, encode, transport and decode without a window or moving your mouse.
 - **Latency comes first.** No buffering of frames on either end. Frames stay on the GPU where the platform allows it.
 - **Platform code sits behind a trait** in the host and viewer, with one module per OS (`#[cfg(windows)]`, `#[cfg(target_os = "macos")]`). Code above the trait does not use `cfg`.
 - **Logic that can be tested belongs in periscope-core.** OS code stays thin.

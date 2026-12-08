@@ -8,7 +8,20 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+anyhow = "1.0.105"
+enigo = "0.6.1"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+mdns-sd = "0.22.1"
+openh264 = "0.9.10"
 periscope-core = { path = "crates/periscope-core" }
+pollster = "0.4.0"
+quinn = { version = "0.11.12", default-features = false, features = ["log", "runtime-tokio", "rustls-ring"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+wgpu = "31.0.1"
+winit = "0.30.13"
+xcap = "0.9.11"
 
 [profile.release]
 lto = "thin"
