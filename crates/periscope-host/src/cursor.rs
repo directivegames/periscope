@@ -23,7 +23,15 @@ pub fn spawn(
     std::thread::spawn(move || {
         let mut shape = None;
         let mut sent = None;
+        let mut checked = std::time::Instant::now();
         while !stop.load(Ordering::Relaxed) {
+            // The pointer belongs to the desktop that has input.
+            if checked.elapsed() >= std::time::Duration::from_millis(250) {
+                checked = std::time::Instant::now();
+                if crate::desktop::follow_input() {
+                    shape = None;
+                }
+            }
             if let Some(pointer) = os::read() {
                 if pointer.showing && shape != Some(pointer.handle) {
                     shape = Some(pointer.handle);

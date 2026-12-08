@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Runs periscope-host at the login window and in each user's session.
+  NOT TESTED YET: see "Step 5 results" in docs/design.md.
+
+  Install, as an administrator:
+    sudo cp periscope-host /usr/local/bin/
+    sudo cp com.periscope.host.plist /Library/LaunchAgents/
+  It starts at the next login window or login.
+
+  launchd loads one copy per session type: at the login window it runs as
+  root, with its own identity and pairings under /var/root; in a user's
+  session it runs as that user. The login window copy stops when someone
+  logs in. Each needs Screen Recording and Accessibility permission.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.periscope.host</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/periscope-host</string>
+    </array>
+    <key>LimitLoadToSessionType</key>
+    <array>
+        <string>Aqua</string>
+        <string>LoginWindow</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+</dict>
+</plist>

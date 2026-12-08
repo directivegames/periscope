@@ -82,6 +82,8 @@ impl Duplication {
                 .SetMultithreadProtected(true);
         }
         let output: IDXGIOutput1 = output.cast()?;
+        // The lock screen can only be duplicated from its own desktop.
+        crate::desktop::follow_input();
         let duplication = unsafe { output.DuplicateOutput(&device) }
             .context("could not start desktop duplication")?;
 
@@ -133,10 +135,15 @@ impl Duplication {
     /// count: the cursor is not in the image.
     pub fn next(&mut self, wait: Duration) -> anyhow::Result<bool> {
         let Some(duplication) = self.duplication.clone() else {
-            // The secure desktop cannot be duplicated without running as
-            // SYSTEM; try again until the normal desktop is back.
+            // The desktop switched. As SYSTEM, follow it, to the lock
+            // screen or a UAC prompt too. Otherwise the secure desktop
+            // cannot be duplicated: try again until the normal one is back.
+            crate::desktop::follow_input();
             match unsafe { self.output.DuplicateOutput(&self.device) } {
-                Ok(duplication) => self.duplication = Some(duplication),
+                Ok(duplication) => {
+                    println!("Got the screen image back");
+                    self.duplication = Some(duplication);
+                }
                 Err(_) => std::thread::sleep(wait),
             }
             return Ok(false);
@@ -150,6 +157,7 @@ impl Duplication {
             Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
             Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
                 // The desktop switched or the display mode changed.
+                println!("Lost the screen image: the desktop or display mode changed");
                 self.duplication = None;
                 return Ok(false);
             }

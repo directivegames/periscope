@@ -65,8 +65,9 @@ The mDNS announcement carries the host's fingerprint, so the viewer can list pai
 
 **Windows**
 
-- `SendInput` does not reach elevated windows (UIPI) unless the host is elevated or uses `uiAccess`, which needs a signed binary under Program Files.
-- UAC prompts and the lock screen are on the secure desktop. Reaching them needs a SYSTEM service that starts a helper in the user's session on the `winlogon` desktop.
+- `SendInput` does not reach elevated windows (UIPI) unless the host is elevated or uses `uiAccess`, which needs a signed binary under Program Files. The service's host runs as SYSTEM, which is enough.
+- UAC prompts and the lock screen are on the secure desktop. Reaching them needs a SYSTEM service that starts a helper in the user's session on the `winlogon` desktop. See "Step 5 results".
+- Ctrl+Alt+Del cannot be sent with `SendInput`. `SendSAS` can, from a service, if the policy allows software to send it. Not done yet.
 - DXGI Desktop Duplication gives a frame only when the screen changes; Windows.Graphics.Capture streams steadily.
 
 ## Order of work
@@ -75,7 +76,7 @@ The mDNS announcement carries the host's fingerprint, so the viewer can list pai
 2. **Done.** Pairing and certificate pinning. See "Pairing" above and "Step 2 results" below.
 3. Hardware encode and decode, and a GPU-only frame path. **Done on Windows**, see "Step 3 results" below. Left: VideoToolbox on macOS, and drawing the decoded texture without copying it to memory.
 4. **Done.** Clipboard, several monitors, cursor channel. See "Step 4 results" below.
-5. Running as a service: secure desktop on Windows, login screen on macOS.
+5. Running as a service: secure desktop on Windows, login screen on macOS. **Done on Windows**, see "Step 5 results" below. Left: macOS, and Ctrl+Alt+Del.
 
 ## Step 1 results
 
@@ -149,6 +150,31 @@ Found and fixed on the way:
 - Right after a switch, the snapshot sometimes showed the old screen: decoded pictures overtook `ScreenChanged`. Fixed with the first frame id described under "The wire".
 
 Not checked yet: the clipboard between two machines (host and viewer on one machine share a clipboard), the Ctrl+Alt+Shift shortcuts and the pointer shape over the picture by hand, screens with different DPI, screens added or removed during a session, and macOS at all.
+
+## Step 5 results
+
+**Windows.** `periscope-host service install` registers a service that runs as LocalSystem and starts with Windows (`periscope-host/src/service.rs`).
+
+- A service runs in session 0, which has no screen. So the service only watches which session has the console (`WTSGetActiveConsoleSessionId`) and starts the host there: it copies its own SYSTEM token, moves the copy to that session, and starts `periscope-host --service-helper` with it on `winsta0\default`. When the console moves to another session, or the host stops, it starts the host again, at most every five seconds.
+- As SYSTEM, the host may open the `Winlogon` desktop, where UAC prompts and the lock screen live. A thread captures, reads the pointer and sends input only on its own desktop, so those threads call `desktop::follow_input` now and then and when duplication is lost, and move to whichever desktop has input (`periscope-host/src/desktop.rs`). For an ordinary user this does nothing.
+- The service's host keeps its identity, paired viewers, pairing code and log in `%ProgramData%\periscope`. The folder is limited to SYSTEM and administrators, because the host's private key is in it. `periscope-host service code` reads the code from there.
+- The install adds a Windows Firewall rule for UDP on private and domain networks. Without it, Windows would block the service silently: services get no firewall prompt.
+
+Checked on one Windows 11 machine, with the service installed view-only and a viewer on the same machine saving a frame every second (`--snapshot FILE.png --every 1`):
+
+- The service started the host as SYSTEM in the console session. A new viewer paired with the code from `periscope-host service code`, and saw both screens with the pointer.
+- A UAC prompt, the lock screen and the sign-in screen all came through, with the pointer, and the desktop came back after each. The host's log shows each switch: it loses the screen image, follows input to the `Winlogon` desktop or back to `Default`, and gets the image back.
+- `service uninstall` removed the service and the firewall rule.
+
+Found on the way:
+
+- On Windows 11 the lock screen with the clock is on the normal desktop. The sign-in screen and UAC prompts are on `Winlogon`.
+- A UAC prompt's dimmed background comes through black; the prompt itself is sharp.
+- Snapshots one second apart, each on a new connection, missed a short UAC prompt: no thread follows the desktop while no viewer is connected. Hence `--every`, which keeps one connection open.
+
+Not checked yet: input on the secure desktop (the test was view-only), switching users, the login screen after a restart before anyone signs in, and a viewer on another machine through the firewall rule.
+
+**macOS.** [platform/macos/com.periscope.host.plist](../platform/macos/com.periscope.host.plist) is a launchd agent for `/Library/LaunchAgents`, loaded both at the login window (as root) and in each user's session. Not tested: nobody has run periscope on a Mac yet.
 
 ## References
 

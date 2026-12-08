@@ -4,7 +4,7 @@ A remote desktop for your local network, written in Rust. It runs on Windows and
 
 Run `periscope-host` on the machine you want to control and `periscope` on the machine you sit at. The viewer finds hosts on the LAN by itself; there is no account, cloud relay or port forwarding.
 
-**Status:** early prototype (step 4 of [the plan](docs/design.md#order-of-work)). It works end to end, but see the limits below.
+**Status:** early prototype (step 5 of [the plan](docs/design.md#order-of-work)). It works end to end, but see the limits below.
 
 ## Use it
 
@@ -28,6 +28,19 @@ With no address, the viewer looks for hosts on the LAN over mDNS, paired ones fi
 - Over the picture, your pointer takes the shape of the host's. When your pointer is elsewhere, the host's pointer is drawn where it is, so you can see someone else move it.
 - Text you copy on one machine can be pasted on the other.
 
+### Run as a service (Windows)
+
+To reach the lock screen and UAC prompts too, run the host as a Windows service. Put `periscope-host.exe` where it will stay, such as `C:\Program Files\periscope`, because Windows runs it from there. Then, from an administrator prompt:
+
+```powershell
+periscope-host service install
+```
+
+- Host options go after `install`, such as `periscope-host service install --view-only`.
+- The service has its own identity and paired viewers, in `%ProgramData%\periscope`, which only administrators can open. `periscope-host service code` prints its pairing code. Its log is `%ProgramData%\periscope\host.log`.
+- It adds a firewall rule that lets viewers in on private and work networks, not public ones.
+- `periscope-host service uninstall` removes the service and the firewall rule, but keeps the pairings.
+
 ### Pairing
 
 The first time a viewer connects to a host, it asks for the code the host prints. After that the two remember each other and no code is needed. Pairing also proves that the viewer is talking to the real host and not to someone in the middle of the network, so a viewer that asks for a code again for a host it has paired with is a warning sign, unless the host was reinstalled or told to forget its viewers.
@@ -50,6 +63,7 @@ Viewer options:
 - `--code CODE`: the pairing code, when the viewer has not paired with the host yet. Without it, the viewer asks.
 - `--screen N`: show the host's screen N first, counting from 1.
 - `--snapshot FILE.png`: save the first frame, with the host's pointer drawn on it, and quit, with no window.
+- `--every SECONDS`: with `--snapshot`, keep the connection open and save `FILE-1.png`, `FILE-2.png` and so on this often, until the host goes away.
 - `--software`: decode on the CPU even if the GPU could.
 - `--no-clipboard`: do not share clipboard text with the host.
 - `--forget-hosts`: unpair every host, then quit.
@@ -61,8 +75,8 @@ Viewer options:
 - Keys are sent by position, so Ctrl stays Ctrl between Windows and macOS.
 - The clipboard is shared as plain text only, up to 1 MB. Pictures and files are not.
 - macOS: the host does not send its pointer yet.
-- macOS: the host needs Screen Recording and Accessibility permission, in System Settings > Privacy & Security.
-- Windows: input does not reach windows running as administrator, UAC prompts or the lock screen.
+- macOS: the host needs Screen Recording and Accessibility permission, in System Settings > Privacy & Security. [platform/macos](platform/macos/com.periscope.host.plist) has a launchd file to run it at the login window, not tested yet.
+- Windows: without the service, input does not reach windows running as administrator, UAC prompts or the lock screen. Ctrl+Alt+Del cannot be sent yet.
 
 ## Build
 

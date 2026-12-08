@@ -5,15 +5,21 @@
 //! the viewer's certificate is enough. Then the host streams a screen as
 //! H.264 datagrams, tells the viewer where its pointer is, shares clipboard
 //! text, and applies the input the viewer sends back. One viewer at a time.
+//!
+//! On Windows it can also run as a service (`periscope-host service`), which
+//! reaches the lock screen and UAC prompts too.
 
 mod capture;
 mod clipboard;
 mod cursor;
+mod desktop;
 mod encode;
 #[cfg(windows)]
 mod gpu;
 mod input;
 mod screens;
+#[cfg(windows)]
+mod service;
 mod software;
 
 use std::collections::HashMap;
@@ -41,6 +47,8 @@ struct Options {
     clipboard: bool,
     video: capture::Settings,
     forget_viewers: bool,
+    /// Started by the Windows service, as SYSTEM in the user's session.
+    service_helper: bool,
 }
 
 /// What the host keeps between sessions.
@@ -49,7 +57,22 @@ struct Host {
     fingerprint: Fingerprint,
     trusted: TrustStore,
     code: String,
+    /// Where the pairing code is written as well as printed, for
+    /// `periscope-host service code`.
+    code_file: Option<std::path::PathBuf>,
     failed_pairings: u32,
+}
+
+impl Host {
+    /// Shows the pairing code, and writes it down if the service runs us.
+    fn show_code(&self, intro: &str) {
+        println!("{intro}: {}", self.code);
+        if let Some(path) = &self.code_file
+            && let Err(err) = std::fs::write(path, &self.code)
+        {
+            eprintln!("could not write {}: {err}", path.display());
+        }
+    }
 }
 
 fn parse_args() -> anyhow::Result<Options> {
@@ -62,6 +85,7 @@ fn parse_args() -> anyhow::Result<Options> {
             max_width: None,
         },
         forget_viewers: false,
+        service_helper: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -74,6 +98,7 @@ fn parse_args() -> anyhow::Result<Options> {
             "--software" => options.video.software = true,
             "--no-clipboard" => options.clipboard = false,
             "--forget-viewers" => options.forget_viewers = true,
+            "--service-helper" => options.service_helper = true,
             "--max-width" => {
                 let width = args.next().context("--max-width needs a number")?;
                 options.video.max_width = Some(
@@ -95,6 +120,8 @@ fn parse_args() -> anyhow::Result<Options> {
                 println!("--software        capture and encode on the CPU, even if the GPU can");
                 println!("--no-clipboard    do not share clipboard text with the viewer");
                 println!("--forget-viewers  unpair every viewer, then quit");
+                println!();
+                println!("periscope-host service    run as a Windows service; see its help");
                 std::process::exit(0);
             }
             other => bail!("unknown argument {other}; try --help"),
@@ -103,18 +130,49 @@ fn parse_args() -> anyhow::Result<Options> {
     Ok(options)
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(err) = run().await {
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = if args.first().is_some_and(|a| a == "service") {
+        service_command(&args[1..])
+    } else {
+        tokio::runtime::Runtime::new()
+            .context("could not start the async runtime")
+            .and_then(|runtime| runtime.block_on(run()))
+    };
+    if let Err(err) = result {
         eprintln!("periscope-host: {err:#}");
         std::process::exit(1);
     }
 }
 
+#[cfg(windows)]
+fn service_command(args: &[String]) -> anyhow::Result<()> {
+    service::command(args)
+}
+
+#[cfg(not(windows))]
+fn service_command(_args: &[String]) -> anyhow::Result<()> {
+    bail!("`periscope-host service` is for Windows; on macOS, see docs/design.md")
+}
+
+/// Where the identity and paired viewers live. The service's host keeps
+/// its own, apart from any user's.
+fn data_dir(options: &Options) -> anyhow::Result<std::path::PathBuf> {
+    #[cfg(windows)]
+    if options.service_helper {
+        return Ok(service::data_dir());
+    }
+    anyhow::ensure!(
+        !options.service_helper,
+        "--service-helper is only for the Windows service"
+    );
+    identity::data_dir()
+}
+
 async fn run() -> anyhow::Result<()> {
     screens::set_dpi_aware();
     let options = parse_args()?;
-    let dir = identity::data_dir()?;
+    let dir = data_dir(&options)?;
     let mut trusted = TrustStore::load(&dir.join("trusted-viewers.txt"))?;
     if options.forget_viewers {
         trusted.clear()?;
@@ -128,8 +186,13 @@ async fn run() -> anyhow::Result<()> {
         provider: provider.clone(),
         fingerprint: identity.fingerprint(),
         trusted,
+        code_file: None,
         failed_pairings: 0,
     };
+    #[cfg(windows)]
+    if options.service_helper {
+        host.code_file = Some(service::code_file(&dir));
+    }
 
     let endpoint = quinn::Endpoint::server(
         server_config(provider, &identity)?,
@@ -181,7 +244,7 @@ async fn run() -> anyhow::Result<()> {
                 .join(", ")
         ),
     }
-    println!("Pairing code for new viewers: {}", host.code);
+    host.show_code("Pairing code for new viewers");
     if options.view_only {
         println!("View only: input and clipboard text from the viewer are ignored.");
     }
@@ -537,7 +600,7 @@ async fn handshake(
             if host.failed_pairings >= PAIRING_ATTEMPTS {
                 host.code = pairing_code(&host.provider)?;
                 host.failed_pairings = 0;
-                println!("Too many failed pairings. New pairing code: {}", host.code);
+                host.show_code("Too many failed pairings. New pairing code");
             }
             return Err(refuse(conn, &mut send, format!("{err:#}")).await);
         }

@@ -69,6 +69,12 @@ impl Stream {
         let _ = self.control.send(ControlMessage::Input(event));
     }
 
+    /// Asks the host to send a whole picture again, even if the screen has
+    /// not changed.
+    pub fn request_keyframe(&self) {
+        let _ = self.control.send(ControlMessage::RequestKeyframe);
+    }
+
     /// Asks the host for another of its screens. The host answers with
     /// [`Event::ScreenChanged`].
     pub fn select_screen(&self, index: usize) {

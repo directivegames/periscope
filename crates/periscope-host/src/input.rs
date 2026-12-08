@@ -30,8 +30,14 @@ fn run(rx: mpsc::Receiver<InputEvent>, screen: &Mutex<Rect>) -> anyhow::Result<(
     let mut enigo = Enigo::new(&Settings::default())
         .map_err(|err| anyhow::anyhow!("could not start input injection: {err}"))?;
     let mut scroll = (0.0f32, 0.0f32);
+    let mut checked = std::time::Instant::now();
 
     for event in rx {
+        // Input goes to the desktop that has input: follow it there.
+        if checked.elapsed() >= std::time::Duration::from_millis(100) {
+            checked = std::time::Instant::now();
+            crate::desktop::follow_input();
+        }
         let result = match event {
             InputEvent::MouseMove { x, y } => {
                 let (x, y) = screen.lock().unwrap().point(x, y);

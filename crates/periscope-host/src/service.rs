@@ -1,0 +1,630 @@
+//! Running the host as a Windows service, so it can also show and control
+//! the lock screen and UAC prompts.
+//!
+//! A service runs in session 0, which has no screen. So the service only
+//! watches which session has the console, and starts the host there as
+//! SYSTEM with `--service-helper`: again when the console moves to another
+//! session (another user, or the login screen) and when the host stops. As
+//! SYSTEM the host may follow input onto the secure desktop (see `desktop`).
+//!
+//! The service keeps its own identity, paired viewers, pairing code and
+//! log in `%ProgramData%\periscope`, which only SYSTEM and administrators
+//! can read.
+
+use std::ffi::c_void;
+use std::io::Write;
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
+    HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LocalFree, NO_ERROR, SetHandleInformation, WAIT_OBJECT_0,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+};
+use windows::Win32::Security::{
+    ACL, DACL_SECURITY_INFORMATION, DuplicateTokenEx, GetSecurityDescriptorDacl,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SecurityImpersonation,
+    SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    TokenPrimary, TokenSessionId,
+};
+use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+use windows::Win32::System::Services::{
+    ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
+    OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_ACTION,
+    SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
+    SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+    SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE,
+    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
+    SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
+    SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP, SERVICE_STOP_PENDING,
+    SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
+    StartServiceCtrlDispatcherW, StartServiceW,
+};
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+
+const NAME: &str = "periscope";
+const DISPLAY_NAME: &str = "periscope host";
+const FIREWALL_RULE: &str = "periscope host";
+/// The standard `DELETE` access right, which the service APIs take as a u32.
+const DELETE: u32 = 0x0001_0000;
+/// How long to wait before starting a host that stopped by itself again.
+const RESTART_DELAY: Duration = Duration::from_secs(5);
+/// The log is started afresh, keeping one old copy, beyond this size.
+const MAX_LOG: u64 = 10 << 20;
+
+const USAGE: &str = "Usage: periscope-host service install [HOST OPTIONS] | uninstall | code
+
+install    run the host as a Windows service, which can also show the lock
+           screen and UAC prompts. HOST OPTIONS such as --view-only go to
+           the host.
+uninstall  stop and remove the service. Its pairings stay in
+           %ProgramData%\\periscope.
+code       print the service's pairing code.
+
+Run these from an administrator prompt.";
+
+/// The service's data folder.
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("periscope")
+}
+
+/// Where the service's host writes its pairing code, for `service code`.
+pub fn code_file(dir: &Path) -> PathBuf {
+    dir.join("pairing-code.txt")
+}
+
+fn log_file(dir: &Path) -> PathBuf {
+    dir.join("host.log")
+}
+
+/// Runs `periscope-host service ARGS`.
+pub fn command(args: &[String]) -> anyhow::Result<()> {
+    match args.first().map(String::as_str) {
+        Some("install") => install(&args[1..]),
+        Some("uninstall") => uninstall(),
+        Some("code") => print_code(),
+        Some("run") => run(&args[1..]),
+        Some("--help" | "-h") | None => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Some(other) => bail!("unknown service command {other}; try `periscope-host service`"),
+    }
+}
+
+/// A service manager handle, closed when dropped.
+struct ScHandle(SC_HANDLE);
+
+impl Drop for ScHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseServiceHandle(self.0);
+        }
+    }
+}
+
+fn open_manager(access: u32) -> anyhow::Result<ScHandle> {
+    unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), access) }
+        .map(ScHandle)
+        .context("could not open the service manager; run this from an administrator prompt")
+}
+
+fn install(host_args: &[String]) -> anyhow::Result<()> {
+    let exe = std::env::current_exe().context("could not find this program's path")?;
+    let mut args = vec!["service".to_string(), "run".to_string()];
+    args.extend(host_args.iter().cloned());
+    let command = command_line(&exe, &args);
+
+    let manager = open_manager(SC_MANAGER_ALL_ACCESS)?;
+    let service = match unsafe {
+        CreateServiceW(
+            manager.0,
+            &HSTRING::from(NAME),
+            &HSTRING::from(DISPLAY_NAME),
+            SERVICE_ALL_ACCESS,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_AUTO_START,
+            SERVICE_ERROR_NORMAL,
+            &HSTRING::from(command),
+            PCWSTR::null(),
+            None,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+        )
+    } {
+        Ok(service) => ScHandle(service),
+        Err(err) if err.code() == ERROR_SERVICE_EXISTS.to_hresult() => {
+            bail!("the service is installed already; run `periscope-host service uninstall` first")
+        }
+        Err(err) => return Err(err).context("could not install the service"),
+    };
+
+    let mut description: Vec<u16> =
+        "Lets paired periscope viewers see and control this computer, including the lock screen."
+            .encode_utf16()
+            .chain([0])
+            .collect();
+    let description = SERVICE_DESCRIPTIONW {
+        lpDescription: PWSTR(description.as_mut_ptr()),
+    };
+    // Start again after a crash, five seconds later.
+    let mut actions = [SC_ACTION {
+        Type: SC_ACTION_RESTART,
+        Delay: 5000,
+    }; 3];
+    let failure = SERVICE_FAILURE_ACTIONSW {
+        dwResetPeriod: 24 * 60 * 60,
+        lpRebootMsg: PWSTR::null(),
+        lpCommand: PWSTR::null(),
+        cActions: actions.len() as u32,
+        lpsaActions: actions.as_mut_ptr(),
+    };
+    unsafe {
+        let _ = ChangeServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_DESCRIPTION,
+            Some((&raw const description).cast()),
+        );
+        let _ = ChangeServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            Some((&raw const failure).cast()),
+        );
+    }
+
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("could not make {}", dir.display()))?;
+    protect(&dir)?;
+    if let Err(err) = allow_through_firewall(&exe) {
+        eprintln!("Could not add a firewall rule, so viewers may not reach the host: {err:#}");
+    }
+    unsafe { StartServiceW(service.0, None) }
+        .context("installed the service, but could not start it")?;
+
+    println!("Installed and started the periscope service.");
+    println!("Its pairing code: periscope-host service code");
+    println!("Its log: {}", log_file(&dir).display());
+    println!(
+        "Windows runs the service from {}, so keep it there.",
+        exe.display()
+    );
+    Ok(())
+}
+
+fn uninstall() -> anyhow::Result<()> {
+    let manager = open_manager(SC_MANAGER_CONNECT)?;
+    let service = match unsafe {
+        OpenServiceW(
+            manager.0,
+            &HSTRING::from(NAME),
+            SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE,
+        )
+    } {
+        Ok(service) => ScHandle(service),
+        Err(err) if err.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => {
+            bail!("the service is not installed")
+        }
+        Err(err) => return Err(err).context("could not open the service"),
+    };
+    let mut status = SERVICE_STATUS::default();
+    if unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) }.is_ok() {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while status.dwCurrentState != SERVICE_STOPPED && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(250));
+            if unsafe { QueryServiceStatus(service.0, &mut status) }.is_err() {
+                break;
+            }
+        }
+    }
+    unsafe { DeleteService(service.0) }.context("could not remove the service")?;
+    let _ = netsh(&[
+        "advfirewall",
+        "firewall",
+        "delete",
+        "rule",
+        &format!("name={FIREWALL_RULE}"),
+    ]);
+    println!(
+        "Removed the periscope service. Its identity and paired viewers stay in {}.",
+        data_dir().display()
+    );
+    Ok(())
+}
+
+fn print_code() -> anyhow::Result<()> {
+    let path = code_file(&data_dir());
+    match std::fs::read_to_string(&path) {
+        Ok(code) => {
+            println!("Pairing code for new viewers: {}", code.trim());
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            bail!("only administrators can read the code; run this from an administrator prompt")
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => bail!(
+            "the service has not made a code yet; is it running? See {}",
+            log_file(&data_dir()).display()
+        ),
+        Err(err) => Err(err).with_context(|| format!("could not read {}", path.display())),
+    }
+}
+
+/// Lets viewers on private and work networks reach the host. Not public
+/// ones: periscope is for a LAN you trust.
+fn allow_through_firewall(exe: &Path) -> anyhow::Result<()> {
+    let name = format!("name={FIREWALL_RULE}");
+    let _ = netsh(&["advfirewall", "firewall", "delete", "rule", &name]);
+    netsh(&[
+        "advfirewall",
+        "firewall",
+        "add",
+        "rule",
+        &name,
+        "dir=in",
+        "action=allow",
+        &format!("program={}", exe.display()),
+        "protocol=UDP",
+        "profile=private,domain",
+        "enable=yes",
+    ])
+}
+
+fn netsh(args: &[&str]) -> anyhow::Result<()> {
+    let output = std::process::Command::new("netsh")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output()
+        .context("could not run netsh")?;
+    if !output.status.success() {
+        bail!(
+            "netsh failed: {}",
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Lets only SYSTEM and administrators into `dir` and what is in it: the
+/// host's private key is there.
+fn protect(dir: &Path) -> anyhow::Result<()> {
+    unsafe {
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+            1,
+            &mut descriptor,
+            None,
+        )
+        .context("could not build the folder's permissions")?;
+        let mut present = Default::default();
+        let mut defaulted = Default::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let result = GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+            .and_then(|()| {
+                SetNamedSecurityInfoW(
+                    &HSTRING::from(dir.as_os_str()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    Some(dacl),
+                    None,
+                )
+                .ok()
+            });
+        LocalFree(Some(HLOCAL(descriptor.0)));
+        result.with_context(|| format!("could not limit who can open {}", dir.display()))
+    }
+}
+
+/// Builds a Windows command line, quoting arguments the way programs
+/// written in C and Rust split them again.
+fn command_line(exe: &Path, args: &[String]) -> String {
+    let mut line = quote(&exe.display().to_string());
+    for arg in args {
+        line.push(' ');
+        line.push_str(&quote(arg));
+    }
+    line
+}
+
+fn quote(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                // Backslashes before a quote are doubled, and the quote escaped.
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    // Backslashes before the closing quote are doubled too.
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// Appends a line to the service's log, with the time.
+fn log(dir: &Path, message: &str) {
+    let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let line = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} service: {message}\n",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
+    );
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_file(dir))
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+static STOP: AtomicBool = AtomicBool::new(false);
+static STATUS_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static HOST_ARGS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// What Windows runs: hands this thread to the service manager, which calls
+/// `service_main` on another one.
+fn run(host_args: &[String]) -> anyhow::Result<()> {
+    let _ = HOST_ARGS.set(host_args.to_vec());
+    let mut name: Vec<u16> = NAME.encode_utf16().chain([0]).collect();
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: PWSTR(name.as_mut_ptr()),
+            lpServiceProc: Some(service_main),
+        },
+        SERVICE_TABLE_ENTRYW::default(),
+    ];
+    unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }.context(
+        "this is for Windows to run; use `periscope-host service install` to set up the service",
+    )
+}
+
+unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
+    let Ok(handle) =
+        (unsafe { RegisterServiceCtrlHandlerExW(&HSTRING::from(NAME), Some(handler), None) })
+    else {
+        return;
+    };
+    STATUS_HANDLE.store(handle.0 as isize, Ordering::Relaxed);
+    set_status(SERVICE_RUNNING);
+    let dir = data_dir();
+    let args = HOST_ARGS.get().cloned().unwrap_or_default();
+    if let Err(err) = supervise(&dir, &args) {
+        log(&dir, &format!("stopped: {err:#}"));
+    }
+    set_status(SERVICE_STOPPED);
+}
+
+unsafe extern "system" fn handler(
+    control: u32,
+    _event: u32,
+    _data: *mut c_void,
+    _context: *mut c_void,
+) -> u32 {
+    match control {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            STOP.store(true, Ordering::Relaxed);
+            set_status(SERVICE_STOP_PENDING);
+            NO_ERROR.0
+        }
+        SERVICE_CONTROL_INTERROGATE => NO_ERROR.0,
+        _ => ERROR_CALL_NOT_IMPLEMENTED.0,
+    }
+}
+
+fn set_status(state: SERVICE_STATUS_CURRENT_STATE) {
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+        } else {
+            0
+        },
+        dwWaitHint: if state == SERVICE_STOP_PENDING {
+            10_000
+        } else {
+            0
+        },
+        ..Default::default()
+    };
+    let handle = SERVICE_STATUS_HANDLE(STATUS_HANDLE.load(Ordering::Relaxed) as *mut c_void);
+    unsafe {
+        let _ = SetServiceStatus(handle, &status);
+    }
+}
+
+/// Keeps one host running in the session that has the console, until the
+/// service is told to stop.
+fn supervise(dir: &Path, host_args: &[String]) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("could not make {}", dir.display()))?;
+    protect(dir)?;
+    let exe = std::env::current_exe().context("could not find this program's path")?;
+    log(dir, "started");
+    let mut helper: Option<Helper> = None;
+    let mut last_start: Option<Instant> = None;
+    while !STOP.load(Ordering::Relaxed) {
+        // No session has the console for a moment while users switch.
+        let session = unsafe { WTSGetActiveConsoleSessionId() };
+        if let Some(running) = &helper {
+            if running.exited() {
+                log(dir, "the host stopped");
+                helper = None;
+            } else if running.session != session {
+                log(dir, &format!("the console moved to session {session}"));
+                helper = None;
+            }
+        }
+        if helper.is_none()
+            && session != u32::MAX
+            && last_start.is_none_or(|t| t.elapsed() >= RESTART_DELAY)
+        {
+            last_start = Some(Instant::now());
+            match Helper::start(&exe, host_args, session, dir) {
+                Ok(started) => {
+                    log(dir, &format!("started the host in session {session}"));
+                    helper = Some(started);
+                }
+                Err(err) => log(dir, &format!("could not start the host: {err:#}")),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    drop(helper);
+    log(dir, "stopped");
+    Ok(())
+}
+
+/// The host, running as SYSTEM in a user's session. Stopped when dropped.
+struct Helper {
+    process: HANDLE,
+    session: u32,
+}
+
+impl Helper {
+    fn start(exe: &Path, host_args: &[String], session: u32, dir: &Path) -> anyhow::Result<Self> {
+        let log_path = log_file(dir);
+        if std::fs::metadata(&log_path).is_ok_and(|m| m.len() > MAX_LOG) {
+            let _ = std::fs::rename(&log_path, dir.join("host.old.log"));
+        }
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .with_context(|| format!("could not open {}", log_path.display()))?;
+        let log_handle = HANDLE(log.as_raw_handle());
+
+        let mut args = vec!["--service-helper".to_string()];
+        args.extend(host_args.iter().cloned());
+        let mut command: Vec<u16> = command_line(exe, &args).encode_utf16().chain([0]).collect();
+        let mut desktop: Vec<u16> = "winsta0\\default".encode_utf16().chain([0]).collect();
+
+        unsafe {
+            SetHandleInformation(log_handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)
+                .context("could not pass the log to the host")?;
+            let mut own = HANDLE::default();
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
+                &mut own,
+            )
+            .context("could not read the service's token")?;
+            let mut token = HANDLE::default();
+            let duplicated = DuplicateTokenEx(
+                own,
+                TOKEN_ALL_ACCESS,
+                None,
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut token,
+            );
+            let _ = CloseHandle(own);
+            duplicated.context("could not copy the service's token")?;
+            let result = SetTokenInformation(
+                token,
+                TokenSessionId,
+                (&raw const session).cast(),
+                size_of::<u32>() as u32,
+            )
+            .context("could not move the token to the user's session")
+            .and_then(|()| {
+                let startup = STARTUPINFOW {
+                    cb: size_of::<STARTUPINFOW>() as u32,
+                    lpDesktop: PWSTR(desktop.as_mut_ptr()),
+                    dwFlags: STARTF_USESTDHANDLES,
+                    hStdOutput: log_handle,
+                    hStdError: log_handle,
+                    ..Default::default()
+                };
+                let mut info = PROCESS_INFORMATION::default();
+                CreateProcessAsUserW(
+                    Some(token),
+                    &HSTRING::from(exe.as_os_str()),
+                    Some(PWSTR(command.as_mut_ptr())),
+                    None,
+                    None,
+                    true,
+                    CREATE_NO_WINDOW,
+                    None,
+                    PCWSTR::null(),
+                    &startup,
+                    &mut info,
+                )
+                .context("could not start the host")?;
+                let _ = CloseHandle(info.hThread);
+                Ok(info.hProcess)
+            });
+            let _ = CloseHandle(token);
+            Ok(Self {
+                process: result?,
+                session,
+            })
+        }
+    }
+
+    fn exited(&self) -> bool {
+        unsafe { WaitForSingleObject(self.process, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = TerminateProcess(self.process, 0);
+            let _ = WaitForSingleObject(self.process, 5000);
+            let _ = CloseHandle(self.process);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_lines_quote_only_what_needs_it() {
+        let exe = Path::new(r"C:\Program Files\periscope\periscope-host.exe");
+        let args = ["service", "run", "--view-only"].map(String::from);
+        assert_eq!(
+            command_line(exe, &args),
+            r#""C:\Program Files\periscope\periscope-host.exe" service run --view-only"#
+        );
+    }
+
+    #[test]
+    fn quoting_keeps_backslashes_and_quotes_intact() {
+        assert_eq!(quote(""), r#""""#);
+        assert_eq!(quote(r"C:\a b\"), r#""C:\a b\\""#);
+        assert_eq!(quote(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(quote(r"no\spaces"), r"no\spaces");
+    }
+}
