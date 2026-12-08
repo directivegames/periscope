@@ -1,0 +1,26 @@
+{
+  "skills": {
+    "coding-agents": {
+      "commit": "0c4c3ef4b2b26a4cf5e5dd4a7de0bca5af0a5330",
+      "computedHash": "eede2434e41b4a439d372c49f40f2c218e7398556b76f6d9047860e12962480d",
+      "skillPath": "skills/dev/coding-agents/SKILL.md",
+      "source": "directivegames/agent-skills",
+      "sourceType": "github"
+    },
+    "html-visualization": {
+      "commit": "0c4c3ef4b2b26a4cf5e5dd4a7de0bca5af0a5330",
+      "computedHash": "2ae60a663282c8a4ea0899a51b7ad1c4b127357ba710f095caa5c7fdc6a34a47",
+      "skillPath": "skills/writing/html-visualization/SKILL.md",
+      "source": "directivegames/agent-skills",
+      "sourceType": "github"
+    },
+    "plain-language": {
+      "commit": "0c4c3ef4b2b26a4cf5e5dd4a7de0bca5af0a5330",
+      "computedHash": "3d6671611ecb14c5c6578b4eec9791860758185734ccd09c32d2ccf5b38c16b8",
+      "skillPath": "skills/writing/plain-language/SKILL.md",
+      "source": "directivegames/agent-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

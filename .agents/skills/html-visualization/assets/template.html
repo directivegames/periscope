@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Two to four words. -->
+<title>Request path</title>
+<style>
+  /* Tokens. Every colour on the page comes from here; each hue has one meaning (see the legend). */
+  :root {
+    --bg: #f7f7f5; --fg: #1d1d1f; --muted: #66666e; --line: #c9c9cf; --card: #ffffff;
+    --accent: #2f6fdb; --accent-soft: #e4edfc;
+    --good: #1f8a4c; --good-soft: #e2f4ea;
+    --bad: #c8372d; --bad-soft: #fbe6e4;
+    --warn: #b26b00; --warn-soft: #fbf0dc;
+    --c1: #7a4fd0; --c1-soft: #eee7fb;
+    --c2: #0f7f86; --c2-soft: #dcf2f3;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #141416; --fg: #ececf0; --muted: #9a9aa4; --line: #3d3d45; --card: #1e1e22;
+      --accent: #6f9dff; --accent-soft: #1d2a45;
+      --good: #4cc483; --good-soft: #17301f;
+      --bad: #ff7a6e; --bad-soft: #3a1c1a;
+      --warn: #f0a83a; --warn-soft: #36290f;
+      --c1: #b292ff; --c1-soft: #2a2040;
+      --c2: #4fc9cf; --c2-soft: #12302f;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #141416; --fg: #ececf0; --muted: #9a9aa4; --line: #3d3d45; --card: #1e1e22;
+    --accent: #6f9dff; --accent-soft: #1d2a45;
+    --good: #4cc483; --good-soft: #17301f;
+    --bad: #ff7a6e; --bad-soft: #3a1c1a;
+    --warn: #f0a83a; --warn-soft: #36290f;
+    --c1: #b292ff; --c1-soft: #2a2040;
+    --c2: #4fc9cf; --c2-soft: #12302f;
+  }
+
+  /* Page */
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1040px; margin: 0 auto; padding: 32px 16px 64px; }
+  h1 { font-size: 30px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  h2 { font-size: 20px; margin: 48px 0 6px; padding-top: 8px; border-top: 1px solid var(--line); }
+  h3 { font-size: 15px; margin: 0 0 8px; }
+  p { margin: 6px 0 14px; max-width: 72ch; }
+  a { color: var(--accent); }
+  .context { margin: 12px 0 0; padding-left: 22px; font-size: 16px; max-width: 76ch; }
+  .context li { margin: 5px 0; }
+  .scope { color: var(--muted); font-size: 13px; margin: 10px 0 0; }
+  code { font-family: var(--mono); font-size: 0.88em; background: var(--card); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; word-break: break-word; }
+  nav { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 18px 0 0; font-size: 14px; }
+  nav a { text-decoration: none; }
+  nav a:hover { text-decoration: underline; }
+  .theme { position: fixed; top: 12px; right: 12px; font: 12px system-ui, sans-serif; color: var(--muted); background: var(--card); border: 1px solid var(--line); border-radius: 99px; padding: 3px 10px; cursor: pointer; }
+  footer { margin-top: 56px; color: var(--muted); font-size: 13px; }
+
+  /* Figures */
+  figure { margin: 14px 0 6px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  figcaption { color: var(--muted); font-size: 13px; margin-top: 8px; }
+  figcaption b { color: var(--fg); }
+  svg { display: block; width: 100%; height: auto; }
+  .wide { overflow-x: auto; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .pair figure { margin: 0; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; border: 1.5px solid; margin-right: 5px; vertical-align: -2px; }
+  .tag { display: inline-block; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); }
+  .tag.good { background: var(--good-soft); color: var(--good); }
+  .tag.bad { background: var(--bad-soft); color: var(--bad); }
+  .tag.warn { background: var(--warn-soft); color: var(--warn); }
+
+  /* SVG vocabulary: shapes take a class, never a fill or stroke attribute. */
+  .box { fill: var(--card); stroke: var(--line); stroke-width: 1.2; }
+  .box-accent { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.4; }
+  .box-good { fill: var(--good-soft); stroke: var(--good); stroke-width: 1.4; }
+  .box-bad { fill: var(--bad-soft); stroke: var(--bad); stroke-width: 1.4; }
+  .box-warn { fill: var(--warn-soft); stroke: var(--warn); stroke-width: 1.4; }
+  .box-c1 { fill: var(--c1-soft); stroke: var(--c1); stroke-width: 1.4; }
+  .box-c2 { fill: var(--c2-soft); stroke: var(--c2); stroke-width: 1.4; }
+  .box-dash { fill: none; stroke: var(--line); stroke-width: 1.2; stroke-dasharray: 5 4; }
+  .t { fill: var(--fg); font-size: 14px; font-weight: 600; }
+  .s { fill: var(--muted); font-size: 12px; }
+  .m { font-family: var(--mono); }
+  .lab { fill: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: 0.08em; }
+  .al { fill: var(--fg); font-size: 12px; paint-order: stroke; stroke: var(--card); stroke-width: 5px; stroke-linejoin: round; }
+  .al-bad { fill: var(--bad); font-weight: 600; }
+  .al-good { fill: var(--good); font-weight: 600; }
+  .a { fill: none; stroke: var(--muted); stroke-width: 1.5; marker-end: url(#arr); }
+  .a-acc { fill: none; stroke: var(--accent); stroke-width: 2; marker-end: url(#arr-acc); }
+  .a-bad { fill: none; stroke: var(--bad); stroke-width: 2.4; marker-end: url(#arr-bad); }
+  .a-good { fill: none; stroke: var(--good); stroke-width: 2.4; marker-end: url(#arr-good); }
+  .a-dash { fill: none; stroke: var(--muted); stroke-width: 1.4; stroke-dasharray: 5 4; marker-end: url(#arr); }
+  .life { stroke: var(--line); stroke-width: 1.2; stroke-dasharray: 4 4; }
+  .act { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1; }
+  .mk { fill: var(--muted); } .mk-acc { fill: var(--accent); } .mk-bad { fill: var(--bad); } .mk-good { fill: var(--good); }
+
+
+  /* Cards */
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px; font-size: 14px; }
+  .card.good { border-top: 3px solid var(--good); }
+  .card.bad { border-top: 3px solid var(--bad); }
+  .card.warn { border-top: 3px solid var(--warn); }
+  .card ul { margin: 0; padding-left: 18px; }
+  .card li { margin: 4px 0; }
+
+  /* Pipeline: stages in order, left to right */
+  .flow { display: grid; grid-template-columns: repeat(4, 1fr); gap: 22px; }
+  .stage { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px; position: relative; font-size: 14px; }
+  .stage:not(:last-child)::after { content: "→"; position: absolute; right: -18px; top: 12px; color: var(--muted); font-size: 18px; }
+  .stage .when { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; color: var(--accent); text-transform: uppercase; }
+
+  /* Matrix and ranked tables */
+  .scroll { overflow-x: auto; }
+  .matrix code { white-space: nowrap; word-break: normal; }
+  .matrix { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .matrix th, .matrix td { padding: 7px 8px; border-bottom: 1px solid var(--line); text-align: center; }
+  .matrix th:first-child, .matrix td:first-child { text-align: left; }
+  .matrix thead th { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .matrix tfoot td { font-size: 12px; color: var(--muted); border-bottom: 0; }
+  .dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; vertical-align: -1px; }
+  .dot.on { background: var(--good); }
+  .dot.part { background: linear-gradient(90deg, var(--good) 50%, var(--line) 50%); }
+  .dot.off { border: 1.5px solid var(--line); }
+  .dot.bad { background: var(--bad); }
+  .num { text-align: right !important; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .barcell { width: 45%; text-align: left !important; }
+  .bar { display: block; height: 10px; width: var(--v); min-width: 2px; border-radius: 3px; background: var(--accent); }
+  .bar.bad { background: var(--bad); } .bar.warn { background: var(--warn); } .bar.good { background: var(--good); }
+
+  /* Detail kept out of the way */
+  details { margin: 10px 0; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; }
+  summary { cursor: pointer; font-weight: 600; }
+  pre { font-family: var(--mono); font-size: 12px; overflow-x: auto; margin: 8px 0 0; }
+
+  @media (max-width: 760px) {
+    .pair, .cards, .flow { grid-template-columns: 1fr; }
+    .stage:not(:last-child)::after { content: "↓"; right: auto; left: 14px; top: auto; bottom: -22px; }
+    .wide svg { min-width: 720px; }
+  }
+</style>
+</head>
+<body>
+<button class="theme" type="button" id="theme" aria-label="Switch colour theme">auto</button>
+
+<!-- Arrow heads shared by every diagram. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="mk"/></marker>
+    <marker id="arr-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="mk-acc"/></marker>
+    <marker id="arr-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="mk-bad"/></marker>
+    <marker id="arr-good" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="mk-good"/></marker>
+  </defs>
+</svg>
+
+<main>
+  <!-- EXAMPLE CONTENT below this line: replace every section with the real topic, delete what you do not use. -->
+  <h1>Request path</h1>
+  <!-- Context for a reader who knows nothing yet: what it is, why it matters, when to use it, the main result.
+       Plain words, one idea per bullet, three to six bullets. -->
+  <ul class="context">
+    <li>Every request from the app goes through four steps before it reaches the data.</li>
+    <li>Two of those steps can wait forever, because they have no time limit.</li>
+    <li>Reading from disk is the slowest step: 180 ms for the slowest 5% of requests.</li>
+    <li>Most requests skip the disk, because 91% are answered from memory.</li>
+  </ul>
+  <p class="scope">Based on <code>develop</code> at <code>abc1234</code>.</p>
+
+  <nav>
+    <a href="#layers">Components</a>
+    <a href="#sequence">Request sequence</a>
+    <a href="#matrix">Auth, retry and timeout by layer</a>
+    <a href="#cost">Latency by step</a>
+    <a href="#sources">Sources</a>
+  </nav>
+
+  <!-- Components and calls -->
+  <h2 id="layers">Components</h2>
+  <p>The client calls the gateway. The service reads the cache first and the store on a miss.</p>
+  <figure>
+    <div class="wide"><svg viewBox="0 0 960 220" role="img" aria-label="Client calls Gateway, Gateway calls Service, Service reads Cache and falls back to Store">
+      <rect class="box" x="20" y="80" width="170" height="64" rx="8"/>
+      <text class="t" x="105" y="108" text-anchor="middle">Client</text>
+      <text class="s m" x="105" y="128" text-anchor="middle">src/client.ts</text>
+
+      <rect class="box-accent" x="270" y="80" width="170" height="64" rx="8"/>
+      <text class="t" x="355" y="108" text-anchor="middle">Gateway</text>
+      <text class="s m" x="355" y="128" text-anchor="middle">src/gateway.ts</text>
+
+      <rect class="box-c1" x="520" y="80" width="170" height="64" rx="8"/>
+      <text class="t" x="605" y="108" text-anchor="middle">Service</text>
+      <text class="s m" x="605" y="128" text-anchor="middle">src/service.ts</text>
+
+      <rect class="box-good" x="770" y="20" width="170" height="64" rx="8"/>
+      <text class="t" x="855" y="48" text-anchor="middle">Cache</text>
+      <text class="s" x="855" y="68" text-anchor="middle">in memory</text>
+
+      <rect class="box-c2" x="770" y="140" width="170" height="64" rx="8"/>
+      <text class="t" x="855" y="168" text-anchor="middle">Store</text>
+      <text class="s" x="855" y="188" text-anchor="middle">disk</text>
+
+      <line class="a" x1="194" y1="112" x2="266" y2="112"/>
+      <line class="a-acc" x1="444" y1="112" x2="516" y2="112"/>
+      <path class="a-good" d="M694,100 C730,100 730,52 766,52"/>
+      <path class="a-bad" d="M694,124 C730,124 730,172 766,172"/>
+      <text class="al al-good" x="752" y="38" text-anchor="end">hit</text>
+      <text class="al al-bad" x="752" y="198" text-anchor="end">miss</text>
+    </svg></div>
+    <div class="legend">
+      <span><i style="border-color:var(--accent);background:var(--accent-soft)"></i>entry point</span>
+      <span><i style="border-color:var(--c1);background:var(--c1-soft)"></i>business logic</span>
+      <span><i style="border-color:var(--good);background:var(--good-soft)"></i>fast path</span>
+      <span><i style="border-color:var(--c2);background:var(--c2-soft)"></i>storage</span>
+    </div>
+    <figcaption>All requests go through the gateway. Only cache misses read the store.</figcaption>
+  </figure>
+
+  <!-- Sequence across processes -->
+  <h2 id="sequence">Request sequence</h2>
+  <p><code>GET /item/42</code> with a cache miss.</p>
+  <figure>
+    <div class="wide"><svg viewBox="0 0 960 300" role="img" aria-label="Sequence: Client sends a request to Gateway, Gateway forwards to Service, Service misses the cache and reads Store, response returns">
+      <text class="t" x="120" y="24" text-anchor="middle">Client</text>
+      <text class="t" x="360" y="24" text-anchor="middle">Gateway</text>
+      <text class="t" x="600" y="24" text-anchor="middle">Service</text>
+      <text class="t" x="840" y="24" text-anchor="middle">Store</text>
+      <line class="life" x1="120" y1="36" x2="120" y2="290"/>
+      <line class="life" x1="360" y1="36" x2="360" y2="290"/>
+      <line class="life" x1="600" y1="36" x2="600" y2="290"/>
+      <line class="life" x1="840" y1="36" x2="840" y2="290"/>
+      <rect class="act" x="354" y="60" width="12" height="200"/>
+      <rect class="act" x="594" y="96" width="12" height="130"/>
+
+      <line class="a-acc" x1="120" y1="64" x2="350" y2="64"/>
+      <text class="al" x="235" y="56" text-anchor="middle">GET /item/42</text>
+      <line class="a" x1="366" y1="100" x2="590" y2="100"/>
+      <text class="al" x="478" y="92" text-anchor="middle">load(42)</text>
+      <path class="a-dash" d="M606,130 h40 v22 h-36"/>
+      <text class="al" x="654" y="146">cache miss</text>
+      <line class="a-bad" x1="606" y1="186" x2="834" y2="186"/>
+      <text class="al al-bad" x="720" y="178" text-anchor="middle">read() · no timeout</text>
+      <line class="a-dash" x1="594" y1="222" x2="370" y2="222"/>
+      <text class="al" x="482" y="214" text-anchor="middle">item</text>
+      <line class="a-dash" x1="354" y1="256" x2="124" y2="256"/>
+      <text class="al" x="240" y="248" text-anchor="middle">200 OK</text>
+    </svg></div>
+    <figcaption><code>Store.read()</code> has no timeout. A slow disk blocks the gateway.</figcaption>
+  </figure>
+
+  <!-- Matrix: items x attributes -->
+  <h2 id="matrix">Auth, retry and timeout by layer</h2>
+  <div class="scroll">
+    <table class="matrix">
+      <thead><tr><th>Concern</th><th>Client</th><th>Gateway</th><th>Service</th><th>Store</th></tr></thead>
+      <tbody>
+        <tr><td>Auth</td><td><span class="dot off"></span></td><td><span class="dot on"></span></td><td><span class="dot off"></span></td><td><span class="dot off"></span></td></tr>
+        <tr><td>Retry</td><td><span class="dot on"></span></td><td><span class="dot part"></span></td><td><span class="dot off"></span></td><td><span class="dot off"></span></td></tr>
+        <tr><td>Timeout</td><td><span class="dot on"></span></td><td><span class="dot on"></span></td><td><span class="dot bad"></span></td><td><span class="dot off"></span></td></tr>
+      </tbody>
+      <tfoot><tr><td colspan="5"><span class="dot on"></span> yes · <span class="dot part"></span> some paths · <span class="dot off"></span> no · <span class="dot bad"></span> needed but missing</td></tr></tfoot>
+    </table>
+  </div>
+
+  <!-- Ranked numbers -->
+  <h2 id="cost">Latency by step</h2>
+  <div class="scroll">
+    <table class="matrix">
+      <thead><tr><th>Step</th><th class="num">p95 ms</th><th class="barcell"></th></tr></thead>
+      <tbody>
+        <tr><td>Store read</td><td class="num">180</td><td class="barcell"><span class="bar bad" style="--v:100%"></span></td></tr>
+        <tr><td>Gateway auth</td><td class="num">42</td><td class="barcell"><span class="bar" style="--v:23%"></span></td></tr>
+        <tr><td>Cache lookup</td><td class="num">3</td><td class="barcell"><span class="bar good" style="--v:2%"></span></td></tr>
+      </tbody>
+      <tfoot><tr><td colspan="3">Bars scale to the largest value. Measured with <code>pnpm bench</code> on 1,000 requests.</td></tr></tfoot>
+    </table>
+  </div>
+
+  <!-- Supporting detail the reader opens only when needed. -->
+  <details>
+    <summary>Latency percentiles</summary>
+    <pre>store.read   p50 120  p95 180  p99 410
+gateway.auth p50  20  p95  42  p99  60</pre>
+  </details>
+
+  <h2 id="sources">Sources</h2>
+  <ul>
+    <li><code>src/gateway.ts</code>: request entry</li>
+    <li><code>src/service.ts</code>: cache, then store</li>
+  </ul>
+  <footer>Generated 2026-01-01 from <code>develop</code> at <code>abc1234</code>.</footer>
+</main>
+
+<script>
+  // Theme switch: auto (follows the OS) -> light -> dark. Storage may be blocked; the page works without it.
+  (function () {
+    var order = ['auto', 'light', 'dark'];
+    var button = document.getElementById('theme');
+    function apply(mode) {
+      if (mode === 'auto') { document.documentElement.removeAttribute('data-theme'); }
+      else { document.documentElement.setAttribute('data-theme', mode); }
+      button.textContent = mode;
+    }
+    var saved = 'auto';
+    try { saved = localStorage.getItem('theme') || 'auto'; } catch (e) {}
+    apply(saved);
+    button.addEventListener('click', function () {
+      var next = order[(order.indexOf(button.textContent) + 1) % order.length];
+      apply(next);
+      try { localStorage.setItem('theme', next); } catch (e) {}
+    });
+  })();
+</script>
+</body>
+</html>
