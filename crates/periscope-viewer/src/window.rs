@@ -15,7 +15,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{Cursor, CursorIcon, CustomCursor, Window, WindowId};
+use winit::window::{Cursor, CursorIcon, CustomCursor, Icon, Window, WindowId};
 
 use crate::keymap;
 use crate::net::{Event, Frame, Latest, Session, StartOptions, Stream};
@@ -201,6 +201,7 @@ impl ApplicationHandler<Event> for App {
         let scale = (1600.0 / w).min(900.0 / h).min(1.0);
         let attributes = Window::default_attributes()
             .with_title(self.title())
+            .with_window_icon(app_icon())
             .with_inner_size(LogicalSize::new(w * scale, h * scale));
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
@@ -781,5 +782,34 @@ impl Gfx {
         }
         self.queue.submit([encoder.finish()]);
         self.queue.present(output);
+    }
+}
+
+/// The app icon for the title bar and the taskbar. macOS takes the Dock icon
+/// from the app bundle instead, so there winit ignores it.
+fn app_icon() -> Option<Icon> {
+    let decoded = image::load_from_memory(include_bytes!("../../../assets/icon/periscope-64.png"))
+        .context("could not decode the app icon")
+        .and_then(|image| {
+            let image = image.into_rgba8();
+            let (width, height) = image.dimensions();
+            Icon::from_rgba(image.into_raw(), width, height).context("could not make the app icon")
+        });
+    match decoded {
+        Ok(icon) => Some(icon),
+        Err(err) => {
+            eprintln!("{err:#}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_icon_decodes() {
+        assert!(app_icon().is_some());
     }
 }

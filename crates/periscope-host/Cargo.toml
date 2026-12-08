@@ -20,3 +20,6 @@ xcap.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
 windows-core.workspace = true
+
+[build-dependencies]
+winresource.workspace = true
