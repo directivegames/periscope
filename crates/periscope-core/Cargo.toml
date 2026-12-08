@@ -7,3 +7,9 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+rcgen.workspace = true
+ring.workspace = true
+spake2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

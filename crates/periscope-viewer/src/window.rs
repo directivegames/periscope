@@ -39,7 +39,7 @@ pub fn run(runtime: &tokio::runtime::Runtime, session: Session, name: &str) -> a
         error: None,
     };
     event_loop.run_app(&mut app)?;
-    app.stream.close();
+    runtime.block_on(app.stream.close());
     match app.error {
         Some(err) => Err(err),
         None => Ok(()),

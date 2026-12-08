@@ -16,8 +16,11 @@ openh264 = "0.9.10"
 periscope-core = { path = "crates/periscope-core" }
 pollster = "0.4.0"
 quinn = { version = "0.11.12", default-features = false, features = ["log", "runtime-tokio", "rustls-ring"] }
+ring = "0.17.14"
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+spake2 = "0.4.0"
+tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 wgpu = "31.0.1"
 winit = "0.30.13"

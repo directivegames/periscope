@@ -22,6 +22,9 @@ use crate::encode::H264;
 pub struct Capture {
     recorder: VideoRecorder,
     frames: Receiver<xcap::Frame>,
+    /// The newest frame, kept across sessions: a still screen sends no new
+    /// frames, and a new viewer still needs one.
+    last: Option<xcap::Frame>,
     pub width: u32,
     pub height: u32,
 }
@@ -45,6 +48,7 @@ impl Capture {
         Ok(Self {
             recorder,
             frames,
+            last: None,
             width: monitor.width()?,
             height: monitor.height()?,
         })
@@ -76,7 +80,6 @@ impl Capture {
         stop: &AtomicBool,
     ) -> anyhow::Result<()> {
         let mut encoder: Option<H264> = None;
-        let mut last: Option<xcap::Frame> = None;
         let mut id = 0u32;
         let mut stats = Stats::new();
 
@@ -85,7 +88,7 @@ impl Capture {
             // and then to answer keyframe requests with the last frame.
             let fresh = match self.frames.recv_timeout(Duration::from_millis(100)) {
                 Ok(frame) => {
-                    last = Some(frame);
+                    self.last = Some(frame);
                     true
                 }
                 Err(RecvTimeoutError::Timeout) => false,
@@ -95,7 +98,7 @@ impl Capture {
             if !fresh && !force_keyframe {
                 continue;
             }
-            let Some(frame) = &last else { continue };
+            let Some(frame) = &self.last else { continue };
 
             let started = Instant::now();
             let factor = scale::factor_for(frame.width, max_width);

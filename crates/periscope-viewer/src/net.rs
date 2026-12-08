@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
+use periscope_core::identity::{Fingerprint, Identity};
+use periscope_core::pairing::{self, Pairing, Role};
+use periscope_core::trust::TrustStore;
 use periscope_core::video::{EncodedFrame, Reassembler};
 use periscope_core::wire::{self, ControlMessage, InputEvent};
 use periscope_core::{ALPN, PROTOCOL_VERSION};
@@ -38,7 +41,7 @@ pub struct Session {
     conn: quinn::Connection,
     send: quinn::SendStream,
     recv: quinn::RecvStream,
-    _endpoint: quinn::Endpoint,
+    endpoint: quinn::Endpoint,
 }
 
 /// Sends input to the host, and closes the connection.
@@ -46,6 +49,7 @@ pub struct Session {
 pub struct Stream {
     control: mpsc::UnboundedSender<ControlMessage>,
     conn: quinn::Connection,
+    endpoint: quinn::Endpoint,
 }
 
 impl Stream {
@@ -53,44 +57,153 @@ impl Stream {
         let _ = self.control.send(ControlMessage::Input(event));
     }
 
-    pub fn close(&self) {
+    /// Closes the connection and waits a moment for the host to hear it,
+    /// so it does not wait for a timeout. Call before the program exits.
+    pub async fn close(&self) {
         self.conn.close(0u32.into(), b"bye");
+        drain(&self.endpoint).await;
     }
 }
 
-pub async fn connect(addr: SocketAddr, code: &str) -> anyhow::Result<Session> {
+async fn drain(endpoint: &quinn::Endpoint) {
+    let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
+}
+
+/// Who the viewer is and who it trusts, for [`connect`].
+pub struct Trust<'a> {
+    pub identity: &'a Identity,
+    pub hosts: &'a mut TrustStore,
+    /// This machine's name, which the host shows and keeps.
+    pub name: &'a str,
+}
+
+/// Connects and gets through the handshake. If the host is not paired yet,
+/// `ask_code` is called for the code the host shows, and the two pair.
+pub async fn connect(
+    addr: SocketAddr,
+    host_name: &str,
+    trust: Trust<'_>,
+    ask_code: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<Session> {
     let mut endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?;
-    endpoint.set_default_client_config(client_config()?);
+    endpoint.set_default_client_config(client_config(trust.identity)?);
     let conn = endpoint
         .connect(addr, "periscope")?
         .await
         .with_context(|| format!("could not connect to {addr}"))?;
 
-    let (mut send, mut recv) = conn.open_bi().await?;
-    send.write_all(
-        &ControlMessage::Hello {
-            protocol_version: PROTOCOL_VERSION,
-            code: code.to_string(),
-        }
-        .encode(),
-    )
-    .await?;
-    match read_message(&mut recv)
-        .await
-        .context("the host did not answer")?
-    {
-        ControlMessage::Welcome { width, height } => Ok(Session {
+    match handshake(&conn, host_name, trust, ask_code).await {
+        Ok((width, height, send, recv)) => Ok(Session {
             width,
             height,
             latest: Arc::new(Mutex::new(None)),
             conn,
             send,
             recv,
-            _endpoint: endpoint,
+            endpoint,
         }),
+        Err(err) => {
+            conn.close(1u32.into(), b"handshake failed");
+            drain(&endpoint).await;
+            Err(err)
+        }
+    }
+}
+
+/// From `Hello` to `Welcome`, pairing on the way if needed. Returns the
+/// host's screen size and the control stream.
+async fn handshake(
+    conn: &quinn::Connection,
+    host_name: &str,
+    trust: Trust<'_>,
+    ask_code: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<(u32, u32, quinn::SendStream, quinn::RecvStream)> {
+    let host = peer_fingerprint(conn)?;
+    let paired = trust.hosts.get(host).is_some();
+    let (mut send, mut recv) = conn.open_bi().await?;
+    send.write_all(
+        &ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            name: trust.name.to_string(),
+            pair: !paired,
+        }
+        .encode(),
+    )
+    .await?;
+
+    let mut answer = read_message(&mut recv)
+        .await
+        .context("the host did not answer")?;
+    if let ControlMessage::NeedPairing = answer {
+        if paired {
+            println!("{host_name} has forgotten this viewer, so the two must pair again.");
+        } else {
+            println!(
+                "{host_name} is not paired with this viewer (host fingerprint {}).",
+                host.short()
+            );
+        }
+        let code = ask_code()?;
+        pairing::check_code(&code)?;
+        pair_with(
+            &code,
+            host,
+            trust.identity.fingerprint(),
+            &mut send,
+            &mut recv,
+        )
+        .await?;
+        trust.hosts.add(host, host_name)?;
+        println!("Paired with {host_name}. Next time no code is needed.");
+        answer = read_message(&mut recv)
+            .await
+            .context("the host did not answer")?;
+    } else if !paired {
+        // The viewer asked to pair; a host that skips it is not to be trusted.
+        bail!("the host did not pair, but this viewer does not know it");
+    }
+
+    match answer {
+        ControlMessage::Welcome { width, height } => Ok((width, height, send, recv)),
         ControlMessage::Rejected { reason } => bail!("the host refused: {reason}"),
         other => bail!("expected Welcome, got {other:?}"),
     }
+}
+
+/// Runs the viewer's side of pairing. See `periscope_core::pairing`.
+async fn pair_with(
+    code: &str,
+    host: Fingerprint,
+    viewer: Fingerprint,
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+) -> anyhow::Result<()> {
+    let (pairing, ours) = Pairing::start(Role::Viewer, code);
+    send.write_all(&ControlMessage::Pake(ours).encode()).await?;
+    let theirs = match read_message(recv).await? {
+        ControlMessage::Pake(theirs) => theirs,
+        ControlMessage::Rejected { reason } => bail!("the host refused: {reason}"),
+        other => bail!("expected a pairing message, got {other:?}"),
+    };
+    let keyed = pairing.finish(&theirs, host, viewer)?;
+    send.write_all(&ControlMessage::Proof(keyed.proof()).encode())
+        .await?;
+    match read_message(recv).await? {
+        ControlMessage::Proof(proof) => keyed.verify(&proof),
+        ControlMessage::Rejected { reason } => bail!("the host refused: {reason}"),
+        other => bail!("expected a pairing proof, got {other:?}"),
+    }
+}
+
+/// The fingerprint of the certificate the host showed in TLS.
+fn peer_fingerprint(conn: &quinn::Connection) -> anyhow::Result<Fingerprint> {
+    let certs = conn
+        .peer_identity()
+        .context("the host showed no certificate")?
+        .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+        .map_err(|_| anyhow::anyhow!("the host's certificate is of an unknown kind"))?;
+    let cert = certs.first().context("the host showed no certificate")?;
+    Ok(Fingerprint::of(cert))
 }
 
 impl Session {
@@ -104,6 +217,7 @@ impl Session {
             conn,
             mut send,
             mut recv,
+            endpoint,
             ..
         } = self;
 
@@ -169,7 +283,11 @@ impl Session {
             });
         }
 
-        Stream { control, conn }
+        Stream {
+            control,
+            conn,
+            endpoint,
+        }
     }
 }
 
@@ -237,13 +355,15 @@ async fn read_message(recv: &mut quinn::RecvStream) -> anyhow::Result<ControlMes
     ControlMessage::decode(&buf)
 }
 
-fn client_config() -> anyhow::Result<quinn::ClientConfig> {
+fn client_config(identity: &Identity) -> anyhow::Result<quinn::ClientConfig> {
     let provider = crypto_provider();
+    let cert = rustls::pki_types::CertificateDer::from(identity.cert_der.clone());
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key_der.clone());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
-        .with_no_client_auth();
+        .with_client_auth_cert(vec![cert], key.into())?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
 
@@ -263,9 +383,9 @@ fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// Accepts the host's self-signed certificate without checking it. The
-/// traffic is encrypted, but a man in the middle is not stopped. Step 2
-/// replaces this with pairing and a pinned certificate.
+/// Accepts the host's self-signed certificate at the TLS level and checks
+/// its signature. Whether the host is trusted is decided after the
+/// handshake, from its fingerprint: see [`connect`].
 #[derive(Debug)]
 struct AcceptAnyCert(Arc<rustls::crypto::CryptoProvider>);
 

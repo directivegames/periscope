@@ -22,14 +22,27 @@ viewer: input --------> QUIC control stream ----------> host: inject input
 | Input | `SendInput` | `CGEvent` | `enigo`, or the OS APIs directly |
 | Clipboard | | | `arboard` |
 | Viewer window | | | `winit` + `wgpu` |
-| Pairing | | | QUIC TLS with a self-signed certificate per device, a short pairing code (SPAKE2), then the certificate is pinned |
+| Pairing | | | QUIC TLS with a self-signed certificate per machine on both sides, a six-digit code through SPAKE2 (`spake2`), then both fingerprints are kept. See "Pairing" below. |
 
 ## The wire
 
-- **Control stream:** one QUIC bidirectional stream, opened by the viewer. Each message is a `u32` length and a small binary message (`periscope_core::wire`). The viewer sends `Hello` with the pairing code; the host answers `Welcome` or `Rejected`. After that the viewer sends `Input` and `RequestKeyframe`.
+- **Control stream:** one QUIC bidirectional stream, opened by the viewer. Each message is a `u32` length and a small binary message (`periscope_core::wire`). The viewer sends `Hello`; the host answers `Welcome`, `NeedPairing` (then `Pake` and `Proof` go each way) or `Rejected`. After that the viewer sends `Input` and `RequestKeyframe`.
 - **Video:** QUIC datagrams. Each encoded frame is cut into chunks with a 9-byte header: frame id, chunk index, chunk count, keyframe flag (`periscope_core::video`). The viewer drops a frame with a missing chunk, asks for a keyframe, and skips frames until one arrives.
 - **Mouse positions** are fractions of the host screen, so the host can scale the video without breaking input.
 - **Keys** are USB HID usage codes, by position. `periscope_core::keys` maps them to Windows virtual keys and macOS key codes.
+
+## Pairing
+
+Both machines have a self-signed certificate that they make once and keep (`periscope_core::identity`). TLS on its own cannot tell whose certificate it is, so:
+
+1. The viewer shows its certificate to the host (TLS client authentication), and both note the other's SHA-256 fingerprint.
+2. If the viewer does not know the host's fingerprint, it says so in `Hello`. If the host does not know the viewer's, it answers `NeedPairing`.
+3. To pair, both run SPAKE2 with the six-digit code the host prints, then each sends an HMAC, keyed with the SPAKE2 result, over both fingerprints as it saw them (`periscope_core::pairing`). If the codes differ, or someone in the middle has two TLS sessions with different certificates, the HMACs do not match.
+4. On success, the host adds the viewer to `trusted-viewers.txt` and the viewer adds the host to `trusted-hosts.txt`. Later connections check the fingerprints and skip pairing.
+
+SPAKE2 means an attacker cannot test codes offline: each try is one guess in a million, against a live host. After three failed pairings the host makes a new code. A pairing has two minutes; the host serves one viewer at a time, so a viewer that stops answering must not hold it.
+
+The mDNS announcement carries the host's fingerprint, so the viewer can list paired hosts first. It is only a hint; the check after the TLS handshake decides.
 
 ## Latency rules
 
@@ -54,7 +67,7 @@ viewer: input --------> QUIC control stream ----------> host: inject input
 ## Order of work
 
 1. **Done.** End to end with the simple parts: `xcap`, `openh264`, `quinn`, `winit` + `wgpu`, `enigo`, `mdns-sd`. See "Step 1 results" below.
-2. Pairing and certificate pinning.
+2. **Done.** Pairing and certificate pinning. See "Pairing" above and "Step 2 results" below.
 3. Hardware encode and decode, and a GPU-only frame path.
 4. Clipboard, several monitors, cursor channel.
 5. Running as a service: secure desktop on Windows, login screen on macOS.
@@ -69,6 +82,22 @@ Measured on Windows, host and viewer on the same machine, a 3840x2160 screen:
 - xcap keeps a DXGI duplication alive after its recorder stops, and Windows allows one per screen per process. The host therefore opens the capture once and reuses it for each viewer.
 
 Not checked yet: input injection (the tests ran with `--view-only`), two separate machines, and macOS at all.
+
+## Step 2 results
+
+Checked end to end on one Windows machine, with separate data folders for host and viewer:
+
+- A new viewer without the code is refused; with a wrong code it is refused; with the right code it pairs and gets video.
+- A paired viewer connects with no code.
+- After `--forget-viewers` on the host, the viewer is told to pair again.
+- A host with a new certificate, which is what someone in the middle looks like, makes the viewer ask for a code again.
+- Three wrong codes make the host print a new code; the old one stops working.
+- Unit tests cover a man in the middle who knows the right code: both sides refuse.
+
+Found and fixed on the way:
+
+- A second session on a still screen got no frame: DXGI sends nothing while nothing changes, and each session started without a frame. The capture now keeps its last frame across sessions.
+- A viewer that quit mid-handshake held the host for 30 seconds, until QUIC timed out, and the next viewer could not connect. The viewer now closes the connection properly when it fails or quits, and the host gives up on a handshake after two minutes.
 
 ## References
 

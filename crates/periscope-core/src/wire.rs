@@ -46,16 +46,25 @@ pub enum InputEvent {
 /// A message on the control stream.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlMessage {
-    /// The viewer's first message.
+    /// The viewer's first message. `pair` asks to pair even if the host
+    /// already trusts this viewer, because the viewer does not trust the host.
     Hello {
         protocol_version: u32,
-        code: String,
+        name: String,
+        pair: bool,
     },
     /// The host accepted the viewer and is about to send video.
     Welcome {
         width: u32,
         height: u32,
     },
+    /// The host's answer to `Hello` when the two must pair first. The viewer
+    /// goes on with `Pake`. See [`crate::pairing`].
+    NeedPairing,
+    /// A SPAKE2 message, one each way.
+    Pake(Vec<u8>),
+    /// Proof of the pairing key: the viewer's first, then the host's.
+    Proof(Vec<u8>),
     /// The host refused the viewer and will close the connection.
     Rejected {
         reason: String,
@@ -72,11 +81,13 @@ impl ControlMessage {
         match self {
             ControlMessage::Hello {
                 protocol_version,
-                code,
+                name,
+                pair,
             } => {
                 out.push(0);
                 out.extend_from_slice(&protocol_version.to_le_bytes());
-                put_str(&mut out, code);
+                put_str(&mut out, name);
+                out.push(*pair as u8);
             }
             ControlMessage::Welcome { width, height } => {
                 out.push(1);
@@ -92,6 +103,15 @@ impl ControlMessage {
                 put_input(&mut out, event);
             }
             ControlMessage::RequestKeyframe => out.push(4),
+            ControlMessage::NeedPairing => out.push(5),
+            ControlMessage::Pake(bytes) => {
+                out.push(6);
+                put_bytes(&mut out, bytes);
+            }
+            ControlMessage::Proof(bytes) => {
+                out.push(7);
+                put_bytes(&mut out, bytes);
+            }
         }
         let len = (out.len() - 4) as u32;
         out[..4].copy_from_slice(&len.to_le_bytes());
@@ -104,7 +124,8 @@ impl ControlMessage {
         let message = match r.u8()? {
             0 => ControlMessage::Hello {
                 protocol_version: r.u32()?,
-                code: r.string()?,
+                name: r.string()?,
+                pair: r.bool()?,
             },
             1 => ControlMessage::Welcome {
                 width: r.u32()?,
@@ -115,6 +136,9 @@ impl ControlMessage {
             },
             3 => ControlMessage::Input(read_input(&mut r)?),
             4 => ControlMessage::RequestKeyframe,
+            5 => ControlMessage::NeedPairing,
+            6 => ControlMessage::Pake(r.bytes()?),
+            7 => ControlMessage::Proof(r.bytes()?),
             tag => bail!("unknown control message {tag}"),
         };
         ensure!(
@@ -137,8 +161,12 @@ pub fn decode_len(bytes: [u8; 4]) -> anyhow::Result<usize> {
 }
 
 fn put_str(out: &mut Vec<u8>, s: &str) {
-    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-    out.extend_from_slice(s.as_bytes());
+    put_bytes(out, s.as_bytes());
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
 }
 
 fn put_input(out: &mut Vec<u8>, event: &InputEvent) {
@@ -227,12 +255,16 @@ impl Reader<'_> {
         Ok(f32::from_le_bytes(self.take()?))
     }
 
-    fn string(&mut self) -> anyhow::Result<String> {
+    fn bytes(&mut self) -> anyhow::Result<Vec<u8>> {
         let len = self.u32()? as usize;
         ensure!(self.0.len() >= len, "control message is cut short");
         let (head, rest) = self.0.split_at(len);
         self.0 = rest;
-        String::from_utf8(head.to_vec()).context("control message has a string that is not UTF-8")
+        Ok(head.to_vec())
+    }
+
+    fn string(&mut self) -> anyhow::Result<String> {
+        String::from_utf8(self.bytes()?).context("control message has a string that is not UTF-8")
     }
 }
 
@@ -250,9 +282,13 @@ mod tests {
     #[test]
     fn every_message_reads_back_as_it_was_written() {
         round_trip(ControlMessage::Hello {
-            protocol_version: 1,
-            code: "123456".into(),
+            protocol_version: 2,
+            name: "laptop".into(),
+            pair: true,
         });
+        round_trip(ControlMessage::NeedPairing);
+        round_trip(ControlMessage::Pake(vec![1, 2, 3]));
+        round_trip(ControlMessage::Proof(vec![0; 32]));
         round_trip(ControlMessage::Welcome {
             width: 2560,
             height: 1440,

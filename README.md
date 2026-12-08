@@ -4,7 +4,7 @@ A remote desktop for your local network, written in Rust. It runs on Windows and
 
 Run `periscope-host` on the machine you want to control and `periscope` on the machine you sit at. The viewer finds hosts on the LAN by itself; there is no account, cloud relay or port forwarding.
 
-**Status:** early prototype (step 1 of [the plan](docs/design.md#order-of-work)). It works end to end, but see the limits below.
+**Status:** early prototype (step 2 of [the plan](docs/design.md#order-of-work)). It works end to end, but see the limits below.
 
 ## Use it
 
@@ -17,25 +17,34 @@ cargo run --release -p periscope-host
 It prints a six-digit pairing code. On the machine you sit at:
 
 ```powershell
-cargo run --release -p periscope-viewer -- --code 123456
+cargo run --release -p periscope-viewer
 ```
 
-With no address, the viewer looks for hosts on the LAN over mDNS and connects to the first one. To pick a host, give its address: `periscope 192.168.1.20 --code 123456`.
+With no address, the viewer looks for hosts on the LAN over mDNS, paired ones first. To pick a host, give its address: `periscope 192.168.1.20`.
+
+### Pairing
+
+The first time a viewer connects to a host, it asks for the code the host prints. After that the two remember each other and no code is needed. Pairing also proves that the viewer is talking to the real host and not to someone in the middle of the network, so a viewer that asks for a code again for a host it has paired with is a warning sign, unless the host was reinstalled or told to forget its viewers.
+
+- After three wrong codes, the host makes a new code and prints it.
+- `periscope-host --forget-viewers` unpairs every viewer. `periscope --forget-hosts` unpairs every host.
+- Each machine keeps its certificate and its paired peers in `%APPDATA%\periscope` on Windows and `~/Library/Application Support/periscope` on macOS. To unpair one peer, delete its line from `trusted-viewers.txt` or `trusted-hosts.txt` there.
 
 Host options:
 
 - `--view-only`: show the screen but ignore the viewer's mouse and keyboard.
 - `--max-width PIXELS`: shrink the screen to at most this width before encoding. The default is 1920, so a 4K screen is sent at 1920x1080.
 - `--port PORT`: listen on another UDP port. The default is 47800.
+- `--forget-viewers`: unpair every viewer, then quit.
 
 Viewer options:
 
-- `--code CODE`: the pairing code. Without it, the viewer asks.
+- `--code CODE`: the pairing code, when the viewer has not paired with the host yet. Without it, the viewer asks.
 - `--snapshot FILE.png`: save the first frame and quit, with no window.
+- `--forget-hosts`: unpair every host, then quit.
 
 ## Limits
 
-- The pairing code is a stand-in. Traffic is encrypted, but the viewer does not check the host's certificate yet, so someone on the LAN could sit in the middle.
 - Video is encoded in software. Expect about 30 frames per second at 1920x1080 and blurry small text on high-resolution screens.
 - Only the primary monitor is shared. The host's cursor is not drawn into the video; the viewer shows its own.
 - Keys are sent by position, so Ctrl stays Ctrl between Windows and macOS. Clipboard sharing is not done.
