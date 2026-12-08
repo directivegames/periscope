@@ -44,7 +44,10 @@ pub struct Duplication {
 
 impl Duplication {
     /// Duplicates the screen the OS calls `name`, on the GPU that drives it.
-    pub fn open(name: &str) -> anyhow::Result<Self> {
+    /// `video`: the device must also convert and encode video. Software
+    /// capture leaves it off, so it works on GPUs without video support,
+    /// such as the basic display driver of a virtual machine.
+    pub fn open(name: &str, video: bool) -> anyhow::Result<Self> {
         let (adapter, output) = find_output(name)?;
         let adapter_desc = unsafe { adapter.GetDesc1()? };
         let adapter_name = String::from_utf16_lossy(&adapter_desc.Description)
@@ -64,7 +67,11 @@ impl Duplication {
                 &adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                if video {
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+                } else {
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                },
                 Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -72,7 +79,13 @@ impl Duplication {
                 Some(&mut context),
             )
         }
-        .with_context(|| format!("could not open {adapter_name} for video"))?;
+        .with_context(|| {
+            if video {
+                format!("could not open {adapter_name} for video")
+            } else {
+                format!("could not open {adapter_name}")
+            }
+        })?;
         let device: ID3D11Device = device.context("no D3D11 device")?;
         let context = context.context("no D3D11 context")?;
         // Media Foundation uses the device from its own threads.

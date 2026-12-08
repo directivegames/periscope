@@ -128,7 +128,7 @@ mod grab {
 
         pub fn open(name: &str) -> anyhow::Result<Self> {
             Ok(Self {
-                duplication: Duplication::open(name)?,
+                duplication: Duplication::open(name, false)?,
             })
         }
 

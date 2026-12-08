@@ -39,7 +39,7 @@ impl GpuSource {
     /// machine without one falls back to software at once, not mid-session.
     pub fn open(name: &str, max_width: Option<u32>) -> anyhow::Result<Self> {
         mf::startup()?;
-        let mut duplication = Duplication::open(name)?;
+        let mut duplication = Duplication::open(name, true)?;
         // Wait for the first image so the converter and encoder can be made
         // now. The first frame of a duplication always has an image.
         let deadline = Instant::now() + Duration::from_secs(2);
