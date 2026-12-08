@@ -1,0 +1,6 @@
+# Shell scripts run on macOS and in Git Bash: keep LF everywhere.
+*.sh text eol=lf
+# Binary assets.
+*.png binary
+*.ico binary
+*.icns binary

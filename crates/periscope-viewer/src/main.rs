@@ -12,6 +12,7 @@ mod keymap;
 #[cfg(windows)]
 mod mf_decode;
 mod net;
+mod update;
 mod window;
 
 use std::io::Write;
@@ -81,6 +82,7 @@ fn parse_args() -> anyhow::Result<Options> {
                 println!(
                     "Usage: periscope [HOST[:PORT]] [--code CODE] [--screen N] [--snapshot FILE.png [--every SECONDS]] [--software] [--no-clipboard] [--ctrl-alt-del] [--forget-hosts]"
                 );
+                println!("       periscope --update | --version");
                 println!();
                 println!("Without HOST, periscope looks for hosts on the LAN, paired ones first.");
                 println!("--code          the pairing code the host shows; asked for when needed");
@@ -96,6 +98,8 @@ fn parse_args() -> anyhow::Result<Options> {
                 println!("--ctrl-alt-del  press Ctrl+Alt+Del on the host once connected");
                 println!("                in the window, Ctrl+Alt+End does it");
                 println!("--forget-hosts  unpair every host, then quit");
+                println!("--update        install the latest release, if newer, then quit");
+                println!("--version       print the version, then quit");
                 std::process::exit(0);
             }
             other if other.starts_with('-') => bail!("unknown argument {other}; try --help"),
@@ -106,7 +110,15 @@ fn parse_args() -> anyhow::Result<Options> {
 }
 
 fn main() {
-    if let Err(err) = run() {
+    let result = match std::env::args().nth(1).as_deref() {
+        Some("--version") => {
+            println!("periscope {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("--update") => periscope_update::update_cli("periscope"),
+        _ => run(),
+    };
+    if let Err(err) = result {
         eprintln!("periscope: {err:#}");
         std::process::exit(1);
     }
@@ -123,6 +135,8 @@ fn run() -> anyhow::Result<()> {
     }
     let identity = Identity::load_or_create(&dir, "viewer")?;
     let runtime = tokio::runtime::Runtime::new()?;
+    // Not for snapshots, which scripts take.
+    let updates = options.snapshot.is_none().then(update::start).flatten();
 
     let (addr, name) = match &options.host {
         Some(host) => (resolve(host)?, host.clone()),
@@ -176,7 +190,13 @@ fn run() -> anyhow::Result<()> {
             &path,
             options.every,
         ),
-        None => window::run(&runtime, session, options.start, screen, &name),
+        None => {
+            let result = window::run(&runtime, session, options.start, screen, &name);
+            if let Some(updates) = updates {
+                updates.finish();
+            }
+            result
+        }
     }
 }
 

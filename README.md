@@ -6,15 +6,32 @@ Run `periscope-host` on the machine you want to control and `periscope` on the m
 
 **Status:** early prototype (step 5 of [the plan](docs/design.md#order-of-work)). It works end to end, but see the limits below.
 
+## Install
+
+Download the installer from the [latest release](https://github.com/directivegames/periscope/releases/latest):
+
+- **Windows** (x64, Windows 10 or 11): `periscope-VERSION-windows-x64-setup.exe` installs the viewer (`periscope`) and the host (`periscope host`) into Program Files, with Start menu entries. It needs administrator rights. Tick "Run the host as a service" on a machine you want to control; see [Run as a service](#run-as-a-service-windows).
+- **macOS** (Apple silicon and Intel, macOS 12.3 or later): open `periscope-VERSION-macos-universal.dmg` and drag `periscope.app` to Applications. Start the programs in Terminal: `/Applications/periscope.app/Contents/MacOS/periscope-host` on the Mac to control, and `/Applications/periscope.app/Contents/MacOS/periscope` to view.
+
+The builds are not code-signed, so SmartScreen and Gatekeeper warn the first time. The `README.txt` that comes with them says how to open them anyway.
+
+### Updates
+
+Installed copies update themselves from GitHub releases:
+
+- The Windows service looks for a new release when it starts and every 6 hours. It downloads it and installs it as soon as no viewer is connected, without asking.
+- The viewer looks when it starts. On Windows without the service, it downloads the new release and installs it when you close the viewer; this asks for administrator rights. On macOS it installs it at once, for the next start.
+- A host you start yourself only says that there is a new release, since a viewer may be using it.
+- `periscope --update` or `periscope-host --update` installs the latest release at once. `--version` prints the version.
+- The host's `--no-update` turns this off, also for the service: `periscope-host service install --no-update`.
+
 ## Use it
 
-On the machine to control:
+On the machine to control, start the host. It prints a six-digit pairing code. On the machine you sit at, start the viewer. From a source checkout:
 
 ```powershell
 cargo run --release -p periscope-host
 ```
-
-It prints a six-digit pairing code. On the machine you sit at:
 
 ```powershell
 cargo run --release -p periscope-viewer
@@ -31,7 +48,7 @@ With no address, the viewer looks for hosts on the LAN over mDNS, paired ones fi
 
 ### Run as a service (Windows)
 
-To reach the lock screen and UAC prompts too, run the host as a Windows service. Put `periscope-host.exe` where it will stay, such as `C:\Program Files\periscope`, because Windows runs it from there. Then, from an administrator prompt:
+To reach the lock screen and UAC prompts too, run the host as a Windows service. The installer does this when you tick "Run the host as a service", and its uninstaller removes the service again. By hand, put `periscope-host.exe` where it will stay, such as `C:\Program Files\periscope`, because Windows runs it from there. Then, from an administrator prompt:
 
 ```powershell
 periscope-host service install
@@ -57,6 +74,7 @@ Host options:
 - `--max-width PIXELS`: shrink the screen to at most this width before encoding. By default the screen is sent at full size on Windows with a hardware encoder, and at most 1920 wide in software.
 - `--software`: capture and encode on the CPU even if the GPU could. Slower; for comparing, or if the GPU path misbehaves.
 - `--no-clipboard`: do not share clipboard text with the viewer.
+- `--no-update`: do not look for new releases.
 - `--port PORT`: listen on another UDP port. The default is 47800.
 - `--forget-viewers`: unpair every viewer, then quit.
 
@@ -79,6 +97,7 @@ Viewer options:
 - The clipboard is shared as plain text only, up to 1 MB. Pictures and files are not.
 - macOS: the host does not send its pointer yet.
 - macOS: the host needs Screen Recording and Accessibility permission, in System Settings > Privacy & Security. [platform/macos](platform/macos/com.periscope.host.plist) has a launchd file to run it at the login window, not tested yet.
+- macOS: the viewer asks for a pairing code in Terminal, so start it from Terminal, not from Finder.
 - Windows: without the service, input does not reach windows running as administrator, UAC prompts or the lock screen, and Ctrl+Alt+Del cannot be pressed.
 
 ## Build
@@ -88,5 +107,9 @@ cargo build --workspace --release
 ```
 
 Installing [NASM](https://www.nasm.us/) before building makes the software H.264 encoder faster: without it, OpenH264 quietly builds without its assembly code.
+
+`cargo xtask dist` builds the installer for this platform in `target/dist`: a setup exe on Windows (it needs [Inno Setup 6](https://jrsoftware.org/isinfo.php)), a disk image on macOS.
+
+To release: set `version` in `Cargo.toml`, add a section for it to [CHANGELOG.md](CHANGELOG.md), and push a tag such as `v0.2.0`. The release workflow builds and checks both installers, and publishes them with the changelog section as the notes. Installed copies then update to it.
 
 See [docs/design.md](docs/design.md) for how it works and [AGENTS.md](AGENTS.md) for the rules the code follows.

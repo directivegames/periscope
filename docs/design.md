@@ -77,6 +77,7 @@ The mDNS announcement carries the host's fingerprint, so the viewer can list pai
 3. Hardware encode and decode, and a GPU-only frame path. **Done on Windows**, see "Step 3 results" below. Left: VideoToolbox on macOS, and drawing the decoded texture without copying it to memory.
 4. **Done.** Clipboard, several monitors, cursor channel. See "Step 4 results" below.
 5. Running as a service: secure desktop on Windows, login screen on macOS. **Done on Windows**, see "Step 5 results" below. Left: macOS.
+6. **Done.** Installers and updates. See "Releases and updates" below.
 
 ## Step 1 results
 
@@ -179,6 +180,21 @@ Checked with the service installed and accepting input: `--ctrl-alt-del` brought
 Not checked yet: clicking on the secure desktop from a viewer (the tests sent no mouse input), switching users, the login screen after a restart before anyone signs in, and a viewer on another machine through the firewall rule.
 
 **macOS.** [platform/macos/com.periscope.host.plist](../platform/macos/com.periscope.host.plist) is a launchd agent for `/Library/LaunchAgents`, loaded both at the login window (as root) and in each user's session. Not tested: nobody has run periscope on a Mac yet.
+
+## Releases and updates
+
+A `v*` tag builds both installers on GitHub Actions (`.github/workflows/release.yml`) with `cargo xtask dist`, checks them as a user installs them, and publishes them with a `SHA256SUMS.txt` and the tag's section of `CHANGELOG.md`.
+
+- **Windows:** an Inno Setup installer for all users, into Program Files, so it needs administrator rights. That is on purpose: the service runs `periscope-host.exe` as SYSTEM, so only administrators may be able to change it. A task installs the service on a first install. A later setup stops the service while it replaces the files and starts it again; the uninstaller removes it.
+- **macOS:** a disk image with `periscope.app`. The viewer is the app's program and the host sits next to it in `Contents/MacOS`, so both update together. Signed ad hoc.
+
+The programs update themselves (`crates/periscope-update`). They ask GitHub's API for the latest release, ignore drafts and pre-releases, pick the file for this platform, and check it against `SHA256SUMS.txt` before using it. Only copies the installer put in place update: a folder with `unins000.exe` on Windows, an app bundle on macOS.
+
+- The **service's host** checks when it starts and every 6 hours. It downloads a newer release into `%ProgramData%\periscope\updates`, which only administrators can change, and runs the setup with `/VERYSILENT` between viewers, so an update never ends a session. The setup stops the service, which ends that host. If the host is still there when the setup ends, the update failed, and it says so in the log.
+- A **host started by hand** only prints that a release is out, with the page and `periscope-host --update`: it may be in a session, and a setup would need an administrator prompt.
+- The **viewer** checks when it starts. On Windows it downloads the setup and runs it with `/SILENT` when the window closes, which shows the administrator prompt and a progress bar. Where the service is installed it leaves the update to the service. On macOS it replaces the bundle at once (copy next to it, then two renames), and the new version runs next time.
+
+Not code-signed yet. Signing would stop the SmartScreen and Gatekeeper warnings; `PERISCOPE_SIGN` and `SIGN_IDENTITY` are where `cargo xtask dist` would take a certificate.
 
 ## References
 

@@ -16,6 +16,7 @@ image.workspace = true
 mdns-sd.workspace = true
 openh264.workspace = true
 periscope-core.workspace = true
+periscope-update.workspace = true
 pollster.workspace = true
 quinn.workspace = true
 rustls.workspace = true

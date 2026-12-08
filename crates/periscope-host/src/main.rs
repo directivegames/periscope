@@ -21,6 +21,7 @@ mod screens;
 #[cfg(windows)]
 mod service;
 mod software;
+mod update;
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -49,6 +50,8 @@ struct Options {
     forget_viewers: bool,
     /// Started by the Windows service, as SYSTEM in the user's session.
     service_helper: bool,
+    /// Do not look for new releases.
+    no_update: bool,
 }
 
 /// What the host keeps between sessions.
@@ -86,6 +89,7 @@ fn parse_args() -> anyhow::Result<Options> {
         },
         forget_viewers: false,
         service_helper: false,
+        no_update: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -99,6 +103,7 @@ fn parse_args() -> anyhow::Result<Options> {
             "--no-clipboard" => options.clipboard = false,
             "--forget-viewers" => options.forget_viewers = true,
             "--service-helper" => options.service_helper = true,
+            "--no-update" => options.no_update = true,
             "--max-width" => {
                 let width = args.next().context("--max-width needs a number")?;
                 options.video.max_width = Some(
@@ -109,8 +114,9 @@ fn parse_args() -> anyhow::Result<Options> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: periscope-host [--port PORT] [--view-only] [--max-width PIXELS] [--software] [--no-clipboard] [--forget-viewers]"
+                    "Usage: periscope-host [--port PORT] [--view-only] [--max-width PIXELS] [--software] [--no-clipboard] [--no-update] [--forget-viewers]"
                 );
+                println!("       periscope-host --update | --version");
                 println!();
                 println!("--view-only       ignore mouse and keyboard input from the viewer");
                 println!(
@@ -119,7 +125,13 @@ fn parse_args() -> anyhow::Result<Options> {
                 println!("                  (default: full size on the GPU, 1920 in software)");
                 println!("--software        capture and encode on the CPU, even if the GPU can");
                 println!("--no-clipboard    do not share clipboard text with the viewer");
+                println!(
+                    "--no-update       do not look for new releases; the service installs them"
+                );
+                println!("                  by itself otherwise");
                 println!("--forget-viewers  unpair every viewer, then quit");
+                println!("--update          install the latest release, if newer, then quit");
+                println!("--version         print the version, then quit");
                 println!();
                 println!("periscope-host service    run as a Windows service; see its help");
                 std::process::exit(0);
@@ -132,12 +144,16 @@ fn parse_args() -> anyhow::Result<Options> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = if args.first().is_some_and(|a| a == "service") {
-        service_command(&args[1..])
-    } else {
-        tokio::runtime::Runtime::new()
+    let result = match args.first().map(String::as_str) {
+        Some("service") => service_command(&args[1..]),
+        Some("--version") => {
+            println!("periscope-host {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("--update") => periscope_update::update_cli("periscope-host"),
+        _ => tokio::runtime::Runtime::new()
             .context("could not start the async runtime")
-            .and_then(|runtime| runtime.block_on(run()))
+            .and_then(|runtime| runtime.block_on(run())),
     };
     if let Err(err) = result {
         eprintln!("periscope-host: {err:#}");
@@ -268,7 +284,26 @@ async fn run() -> anyhow::Result<()> {
         println!("View only: input and clipboard text from the viewer are ignored.");
     }
 
-    while let Some(incoming) = endpoint.accept().await {
+    // The service's host installs a new release itself, keeping it in its
+    // own folder, which only administrators can change.
+    let mut updates = if options.no_update {
+        tokio::sync::mpsc::unbounded_channel().1
+    } else if options.service_helper {
+        update::watch(true, dir.join("updates"))
+    } else {
+        update::watch(false, periscope_update::user_downloads())
+    };
+
+    loop {
+        // Between viewers, so an update never cuts a session short.
+        let incoming = tokio::select! {
+            incoming = endpoint.accept() => incoming,
+            Some(ready) = updates.recv() => {
+                ready.install().await;
+                continue;
+            }
+        };
+        let Some(incoming) = incoming else { break };
         let peer = incoming.remote_address();
         let conn = match incoming.await {
             Ok(conn) => conn,

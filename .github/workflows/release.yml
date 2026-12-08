@@ -1,0 +1,282 @@
+# Builds the Windows and macOS packages (Windows setup exe, macOS disk
+# image) with `cargo xtask dist` and, for a version tag, publishes them as
+# a GitHub release. The programs update themselves from these releases.
+#
+#   git tag v0.1.0 && git push origin v0.1.0   -> build + release v0.1.0
+#   Actions > Release > Run workflow           -> build only (files as
+#                                                 workflow artifacts)
+#   pull request touching packaging (paths below) -> build only
+#
+# The tag must match `version` in Cargo.toml ([workspace.package]), and
+# CHANGELOG.md must have a section for it: it becomes the release notes. A
+# tag with a hyphen (v0.2.0-beta.1) makes a pre-release, which the
+# programs do not update to. Builds are not code-signed (macOS: ad hoc).
+#
+# Before uploading, each job smoke-tests the build as a user installs it:
+# `--version` of both programs, and an update to the latest release
+# (`--update`, skipped until there is one). On Windows the setup also
+# installs the service, a viewer takes a snapshot through it, and the
+# uninstaller must remove the service. The logs and pictures are kept as
+# smoke-* artifacts.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  # Build and smoke-test (no release) pull requests that change packaging.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/scripts/**
+      - platform/**
+      - xtask/**
+      - assets/icon/**
+      - crates/periscope-update/**
+      - crates/periscope-host/src/service.rs
+      - crates/periscope-host/src/update.rs
+      - crates/periscope-viewer/src/update.rs
+      - Cargo.toml
+      - Cargo.lock
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  # Cancel superseded pull request runs, never a release.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+      - name: Check the tag matches the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: bash .github/scripts/check-version.sh "${GITHUB_REF_NAME#v}"
+      - name: Inno Setup and NASM
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --yes --no-progress
+          }
+          # NASM makes OpenH264's software encoder faster.
+          choco install nasm --yes --no-progress
+          Add-Content $env:GITHUB_PATH "$env:ProgramFiles\NASM"
+      - name: Build the installer
+        run: cargo xtask dist
+      - name: Smoke test (install with the service, snapshot, uninstall)
+        shell: bash
+        env:
+          # Pass /VERYSILENT etc. to Windows programs as they are, not as
+          # MSYS paths.
+          MSYS2_ARG_CONV_EXCL: "*"
+        run: |
+          set -x
+          mkdir -p smoke
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          setup=$(ls target/dist/periscope-*-windows-*-setup.exe | head -n 1)
+
+          # Silently, with the service, as an administrator would.
+          "$setup" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=service \
+            "/LOG=$(cygpath -w "$PWD/smoke/windows-setup.log")"
+          dir="$(cygpath "$PROGRAMFILES")/periscope"
+          ls -l "$dir"
+          "$dir/periscope.exe" --version | tee smoke/windows-version.txt
+          "$dir/periscope-host.exe" --version | tee -a smoke/windows-version.txt
+          grep -qx "periscope $version" smoke/windows-version.txt
+          grep -qx "periscope-host $version" smoke/windows-version.txt
+
+          # The service runs, and its host makes a pairing code.
+          sc query periscope | tee smoke/windows-service.txt
+          grep -q RUNNING smoke/windows-service.txt
+          data="$(cygpath "$PROGRAMDATA")/periscope"
+          for _ in $(seq 60); do [ -s "$data/pairing-code.txt" ] && break; sleep 1; done
+          cat "$data/host.log" || true
+
+          # A viewer pairs with it and saves a picture. The runner's screen
+          # has no hardware encoder, so a failure here is only a warning.
+          if [ -s "$data/pairing-code.txt" ]; then
+            if ! timeout 120 "$dir/periscope.exe" 127.0.0.1 --code "$(cat "$data/pairing-code.txt")" \
+                --snapshot smoke/windows-snapshot.png > smoke/windows-viewer.txt 2>&1; then
+              cat smoke/windows-viewer.txt
+              echo "::warning::the viewer could not take a snapshot through the service"
+            fi
+          else
+            echo "::warning::the service's host made no pairing code"
+          fi
+          cp "$data/host.log" smoke/windows-host.log || true
+
+          # Self-update: pretending to be old, the installed viewer
+          # downloads the latest release's setup and starts it. Skipped
+          # until a release is out, or when GitHub's rate limit for the
+          # runners' shared address refuses.
+          before=$(sha256sum "$dir/periscope.exe" | cut -d' ' -f1)
+          if PERISCOPE_FAKE_VERSION=0.0.1 "$dir/periscope.exe" --update > smoke/windows-update.txt 2>&1; then
+            cat smoke/windows-update.txt
+            for _ in $(seq 120); do
+              after=$(sha256sum "$dir/periscope.exe" 2>/dev/null | cut -d' ' -f1)
+              [ -n "$after" ] && [ "$after" != "$before" ] && break
+              sleep 1
+            done
+            [ "$after" != "$before" ] || { echo "the update did not replace the exe"; exit 1; }
+            for _ in $(seq 120); do tasklist | grep -qi -- '-setup' || break; sleep 1; done
+            "$dir/periscope.exe" --version
+            sc query periscope | grep RUNNING
+          elif grep -q "no release has been published yet\|rate limit" smoke/windows-update.txt; then
+            echo "::warning::update test skipped: $(cat smoke/windows-update.txt)"
+          else
+            cat smoke/windows-update.txt; exit 1
+          fi
+
+          # Uninstall: it removes the service too. unins000.exe hands over
+          # to a copy of itself in %TEMP% and returns at once, so wait for
+          # the folder to go.
+          "$dir/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          for _ in $(seq 60); do [ -e "$dir" ] || break; sleep 1; done
+          if [ -e "$dir" ]; then ls -la "$dir"; echo "the uninstaller left $dir"; exit 1; fi
+          if sc query periscope; then echo "the uninstaller left the service"; exit 1; fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: smoke-windows
+          path: smoke/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: target/dist/*-setup.exe
+          if-no-files-found: error
+
+  macos:
+    name: macOS disk image
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust toolchain (Apple silicon + Intel)
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustc --version
+      - name: Check the tag matches the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: bash .github/scripts/check-version.sh "${GITHUB_REF_NAME#v}"
+      - name: Build the disk image
+        run: cargo xtask dist --universal
+      - name: Check the bundle
+        run: |
+          app=target/macos/periscope.app
+          lipo -archs "$app/Contents/MacOS/periscope"
+          lipo -archs "$app/Contents/MacOS/periscope-host"
+          codesign --verify --strict --deep --verbose=2 "$app"
+          plutil -p "$app/Contents/Info.plist"
+          "$app/Contents/MacOS/periscope" --version
+          "$app/Contents/MacOS/periscope-host" --version
+      - name: Smoke test (install from the disk image, version, update)
+        run: |
+          set -x
+          mkdir -p smoke
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+
+          # Install as a user would, from the disk image.
+          dmg=$(ls target/dist/periscope-*-macos-*.dmg | head -n 1)
+          hdiutil attach -nobrowse -readonly -mountpoint /tmp/periscope-dmg "$dmg"
+          ls -la /tmp/periscope-dmg
+          test "$(readlink /tmp/periscope-dmg/Applications)" = /Applications
+          test -f /tmp/periscope-dmg/README.txt
+          cp -R /tmp/periscope-dmg/periscope.app /Applications/
+          hdiutil detach /tmp/periscope-dmg
+          app=/Applications/periscope.app
+          codesign --verify --strict --deep "$app"
+          "$app/Contents/MacOS/periscope" --version | tee smoke/macos-version.txt
+          "$app/Contents/MacOS/periscope-host" --version | tee -a smoke/macos-version.txt
+          grep -qx "periscope $version" smoke/macos-version.txt
+          grep -qx "periscope-host $version" smoke/macos-version.txt
+
+          # Self-update: pretending to be old, the installed app replaces
+          # itself with the latest release's. Skipped until a release is
+          # out, or on GitHub's rate limit.
+          if PERISCOPE_FAKE_VERSION=0.0.1 "$app/Contents/MacOS/periscope" --update > smoke/macos-update.txt 2>&1; then
+            cat smoke/macos-update.txt
+            codesign --verify --strict --deep "$app"
+            "$app/Contents/MacOS/periscope" --version
+          elif grep -q "no release has been published yet\|rate limit" smoke/macos-update.txt; then
+            echo "::warning::update test skipped: $(cat smoke/macos-update.txt)"
+          else
+            cat smoke/macos-update.txt; exit 1
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: smoke-macos
+          path: smoke/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: target/dist/*.dmg
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            CHANGELOG.md
+            .github/scripts
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "{windows,macos}"
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum *.exe *.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          prerelease=()
+          [[ $TAG == *-* ]] && prerelease=(--prerelease)
+          # What changed, from CHANGELOG.md, then the downloads.
+          bash .github/scripts/release-notes.sh "${TAG#v}" > notes.md
+          cat >> notes.md <<'EOF'
+
+          ### Downloads
+
+          - **Windows** (x64, Windows 10/11): `periscope-@VERSION@-windows-x64-setup.exe`: installs the viewer and the host into Program Files, and can run the host as a service.
+          - **macOS** (Apple silicon and Intel, macOS 12.3+): `periscope-@VERSION@-macos-universal.dmg`: open it and drag `periscope.app` to Applications. The viewer and the host are in `periscope.app/Contents/MacOS`.
+
+          Installed copies update themselves from here. The builds are not code-signed: Windows SmartScreen and macOS Gatekeeper warn on first start. `README.txt` (on the disk image, and in the install folder) explains how to open them anyway. `SHA256SUMS.txt` lists the checksums.
+          EOF
+          # The heredoc is quoted (the Markdown has backticks); fill in the
+          # version afterwards.
+          sed -i "s/@VERSION@/${TAG#v}/g" notes.md
+          gh release create "$TAG" dist/*.exe dist/*.dmg dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "periscope ${TAG#v}" \
+            --notes-file notes.md \
+            --generate-notes \
+            "${prerelease[@]}"

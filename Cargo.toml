@@ -1,11 +1,25 @@
 [workspace]
 resolver = "3"
-members = ["crates/periscope-core", "crates/periscope-host", "crates/periscope-viewer"]
+members = [
+    "crates/periscope-core",
+    "crates/periscope-host",
+    "crates/periscope-update",
+    "crates/periscope-viewer",
+    "xtask",
+]
+# `cargo build` without -p builds the programs, not the packaging tool.
+default-members = [
+    "crates/periscope-core",
+    "crates/periscope-host",
+    "crates/periscope-update",
+    "crates/periscope-viewer",
+]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/directivegames/periscope"
 
 [workspace.dependencies]
 anyhow = "1.0.105"
@@ -15,6 +29,7 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 mdns-sd = "0.22.1"
 openh264 = "0.9.10"
 periscope-core = { path = "crates/periscope-core" }
+periscope-update = { path = "crates/periscope-update" }
 pollster = "0.4.0"
 quinn = { version = "0.11.12", default-features = false, features = ["log", "runtime-tokio", "rustls-ring"] }
 ring = "0.17.14"

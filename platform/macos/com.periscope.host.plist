@@ -4,8 +4,7 @@
   Runs periscope-host at the login window and in each user's session.
   NOT TESTED YET: see "Step 5 results" in docs/design.md.
 
-  Install, as an administrator:
-    sudo cp periscope-host /usr/local/bin/
+  Install periscope.app in /Applications, then, as an administrator:
     sudo cp com.periscope.host.plist /Library/LaunchAgents/
   It starts at the next login window or login.
 
@@ -20,7 +19,7 @@
     <string>com.periscope.host</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/bin/periscope-host</string>
+        <string>/Applications/periscope.app/Contents/MacOS/periscope-host</string>
     </array>
     <key>LimitLoadToSessionType</key>
     <array>

@@ -9,7 +9,11 @@ periscope is a LAN-only remote desktop in Rust for Windows and macOS. The main p
 - `crates/periscope-core`: what both ends agree on, with no OS or UI code: `wire` (control messages), `video` (frames to datagrams and back), `keys` (HID usage to OS key codes), `scale` (frame sizes), `cursor` (pointer images), `clipboard` (`ClipboardSync`, which stops text echoing back), `h264` (NAL units, keyframes), `yuv` (NV12 and its colour rules), `identity` (certificates, the data folder), `trust` (paired peers), `pairing` (SPAKE2 and the proofs).
 - `crates/periscope-host`: runs on the machine being controlled. `capture` (the `Source` trait and the send loop), `gpu` (Windows: DXGI duplication, the D3D11 video processor, Media Foundation hardware encoders), `software` (DXGI read back to memory on Windows, xcap on macOS) and `encode` (OpenH264), `screens` (the list of screens, DPI awareness), `input` (enigo; `SendInput` for mouse moves on Windows), `cursor` (the pointer's shape and position), `clipboard` (arboard), `desktop` (following input onto the lock screen's desktop), `service` (the Windows service), and `main` (QUIC, mDNS, the session).
 - `crates/periscope-viewer`: runs on the machine you sit at. The binary is `periscope`. `discover` (mDNS), `net` (QUIC, the decode thread), `decode` (the `Decoder` trait and OpenH264), `mf_decode` (Windows: Media Foundation with DXVA), `window` (winit and wgpu, input events, the host's pointer), `keymap` (winit keys to HID usage), `clipboard` (the same as the host's).
-- `platform/macos`: the launchd file for running the host at the login window.
+- `crates/periscope-update`: updates from GitHub releases, for both programs: `github` (the latest release and its files), `install` (where the installed copy is, the checksum, running the setup or replacing the app bundle). The host's `update` and the viewer's `update` decide when.
+- `xtask`: `cargo xtask dist` builds the installer for this platform in `target/dist`.
+- `platform/windows`: the Inno Setup script, which also installs, restarts and removes the service. `platform/macos`: the app bundle (`bundle.sh`, `Info.plist`) and the launchd file for running the host at the login window. Each has the `README.txt` that goes with the installer.
+- `.github/workflows`: `ci.yml` (format, clippy, tests on Windows and macOS) and `release.yml` (build and smoke-test both installers; publish them for a `v*` tag).
+- [CHANGELOG.md](CHANGELOG.md): one section per release, which becomes the release notes.
 - [docs/design.md](docs/design.md): the pipeline, the crates we use, and the platform problems we know about.
 
 ## Commands
@@ -37,6 +41,9 @@ cargo test --workspace --locked
 - **Logic that can be tested belongs in periscope-core.** OS code stays thin.
 - **Everything on the wire is encrypted**, even on a LAN. Peers must pair before a host accepts input.
 - **Errors:** `anyhow` with `.with_context` saying what failed. Show `format!("{err:#}")` to the user.
+
+- **Updates install code from GitHub as SYSTEM** on machines with the service. Keep the checks: only installed copies update, every download must match the release's `SHA256SUMS.txt`, the service keeps its setup in its own folder that only administrators can change, and it installs only when no viewer is connected. Development builds do not look for updates unless `PERISCOPE_CHECK_UPDATES` is set; `PERISCOPE_FAKE_VERSION` pretends to be an older version.
+- **Releases:** set `version` in `Cargo.toml`, add its section to `CHANGELOG.md`, and push a `v` tag after CI passes. Ask the user before tagging.
 
 ## Tests
 
