@@ -102,7 +102,7 @@ jobs:
           # The service runs, and its host makes a pairing code.
           sc query periscope | tee smoke/windows-service.txt
           grep -q RUNNING smoke/windows-service.txt
-          data="$(cygpath "$PROGRAMDATA")/periscope"
+          data=/c/ProgramData/periscope
           for _ in $(seq 60); do [ -s "$data/pairing-code.txt" ] && break; sleep 1; done
           cat "$data/host.log" || true
 
