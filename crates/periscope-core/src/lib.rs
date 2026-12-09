@@ -17,6 +17,7 @@ pub mod pairing;
 pub mod permissions;
 pub mod scale;
 pub mod service;
+pub mod stats;
 pub mod trust;
 pub mod video;
 pub mod wire;
@@ -24,7 +25,7 @@ pub mod yuv;
 
 /// Bumped whenever a message changes in a way an older peer cannot read.
 /// The host refuses a viewer with another version, naming both apps' versions.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The ALPN name both ends put in the TLS handshake, so a QUIC peer that is
 /// not periscope fails at once.

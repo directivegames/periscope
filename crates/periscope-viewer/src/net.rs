@@ -9,9 +9,10 @@ use anyhow::{Context, bail};
 use periscope_core::identity::{Fingerprint, Identity};
 use periscope_core::keys;
 use periscope_core::pairing::{self, Pairing, Role};
+use periscope_core::stats::{self, Totals, ViewerStats};
 use periscope_core::trust::TrustStore;
 use periscope_core::video::{EncodedFrame, Reassembler};
-use periscope_core::wire::{self, ControlMessage, CursorImage, InputEvent, ScreenInfo};
+use periscope_core::wire::{self, ControlMessage, CursorImage, HostStats, InputEvent, ScreenInfo};
 use periscope_core::yuv::Nv12;
 use periscope_core::{ALPN, PROTOCOL_VERSION};
 use tokio::sync::mpsc;
@@ -30,6 +31,8 @@ pub enum Event {
     CursorPosition { x: f32, y: f32, visible: bool },
     /// The host now sends this screen, an index into [`Session::screens`].
     ScreenChanged(usize),
+    /// How the video is doing, about once a second.
+    Stats(Arc<ViewerStats>),
     /// The connection ended.
     Closed(String),
 }
@@ -43,6 +46,9 @@ pub struct StartOptions {
     pub clipboard: bool,
     /// Ask the host for Ctrl+Alt+Del once connected.
     pub ctrl_alt_del: bool,
+    /// Print the stats every second, for the list to show, rather than
+    /// every few seconds.
+    pub stats_every_second: bool,
 }
 
 /// A connection that has passed the handshake.
@@ -302,6 +308,7 @@ impl Session {
         notify: impl Fn(Event) + Send + Sync + 'static,
     ) -> Stream {
         let notify = Arc::new(notify);
+        let collected = Arc::new(Mutex::new(Collected::default()));
         let (control, mut control_rx) = mpsc::unbounded_channel::<ControlMessage>();
         let swap_keys = keys::swaps_control_and_command(keys::this_os(), &self.host_os);
         let Session {
@@ -343,6 +350,7 @@ impl Session {
             let notify = notify.clone();
             let conn = conn.clone();
             let latest = latest.clone();
+            let collected = collected.clone();
             tokio::spawn(async move {
                 let reason = loop {
                     match read_message(&mut recv).await {
@@ -360,6 +368,9 @@ impl Session {
                             if let Some(clipboard) = &clipboard {
                                 clipboard.text_from_peer(text);
                             }
+                        }
+                        Ok(ControlMessage::HostStats(host)) => {
+                            collected.lock().unwrap().host = Some(host);
                         }
                         Ok(message) => break format!("unexpected message {message:?}"),
                         Err(_) => match conn.closed().await {
@@ -383,11 +394,15 @@ impl Session {
         {
             let control = control.clone();
             let notify = notify.clone();
+            let collected = collected.clone();
             let software = options.software;
-            std::thread::spawn(move || decode(frames_rx, latest, control, notify, software));
+            std::thread::spawn(move || {
+                decode(frames_rx, latest, control, notify, collected, software)
+            });
         }
         {
             let control = control.clone();
+            let collected = collected.clone();
             let conn = conn.clone();
             tokio::spawn(async move {
                 let mut reassembler = Reassembler::new();
@@ -396,6 +411,7 @@ impl Session {
                 // before this task started listening.
                 asked.ask(&control);
                 while let Ok(datagram) = conn.read_datagram().await {
+                    collected.lock().unwrap().received += datagram.len() as u64;
                     let pushed = match reassembler.push(&datagram) {
                         Ok(pushed) => pushed,
                         Err(err) => {
@@ -403,14 +419,55 @@ impl Session {
                             continue;
                         }
                     };
-                    if pushed.request_keyframe {
-                        asked.ask(&control);
+                    if pushed.request_keyframe && asked.ask(&control) {
+                        collected.lock().unwrap().keyframes_asked += 1;
                     }
                     if let Some(frame) = pushed.frame
                         && frames_tx.send(frame).is_err()
                     {
                         break;
                     }
+                }
+            });
+        }
+
+        // Stats, once a second until the connection ends.
+        {
+            let conn = conn.clone();
+            let every_second = options.stats_every_second;
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(stats::PERIOD);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                // The first tick comes at once, with nothing to show.
+                tick.tick().await;
+                let start = (Instant::now(), Collected::default());
+                let mut last = start.clone();
+                // A terminal gets a line every few seconds, over those
+                // seconds, so a slow screen does not read as zero.
+                let mut logged = start;
+                loop {
+                    tokio::select! {
+                        _ = tick.tick() => {}
+                        _ = conn.closed() => break,
+                    }
+                    let now = Instant::now();
+                    let current = collected.lock().unwrap().clone();
+                    let stats = current.stats_since(&last.1, now - last.0, conn.rtt());
+                    if every_second {
+                        println!(
+                            "{}{}",
+                            crate::hosts_window::STATS,
+                            stats.summary().join(" · ")
+                        );
+                    } else if now - logged.0 >= LOG_PERIOD {
+                        let over = current.stats_since(&logged.1, now - logged.0, conn.rtt());
+                        if over.width > 0 {
+                            println!("{}", over.log_line());
+                        }
+                        logged = (now, current.clone());
+                    }
+                    last = (now, current);
+                    notify(Event::Stats(Arc::new(stats)));
                 }
             });
         }
@@ -424,6 +481,55 @@ impl Session {
     }
 }
 
+/// How often a session run from a terminal prints its stats.
+const LOG_PERIOD: Duration = Duration::from_secs(5);
+
+/// What the network tasks and the decode thread count for the stats.
+#[derive(Default, Clone)]
+struct Collected {
+    decoded: Totals,
+    /// Bytes of video datagrams received.
+    received: u64,
+    keyframes_asked: u64,
+    decoder: String,
+    size: (u32, u32),
+    host: Option<HostStats>,
+}
+
+impl Collected {
+    /// The stats from `earlier` to now, `elapsed` later.
+    fn stats_since(
+        &self,
+        earlier: &Collected,
+        elapsed: Duration,
+        round_trip: Duration,
+    ) -> ViewerStats {
+        let decoded = self.decoded.rates_since(&earlier.decoded, elapsed);
+        let received = Totals {
+            bytes: self.received,
+            ..Totals::default()
+        }
+        .rates_since(
+            &Totals {
+                bytes: earlier.received,
+                ..Totals::default()
+            },
+            elapsed,
+        );
+        ViewerStats {
+            width: self.size.0,
+            height: self.size.1,
+            decoder: self.decoder.clone(),
+            fps: decoded.fps,
+            decode: decoded.busy_per_frame,
+            received_bits_per_second: received.bits_per_second,
+            round_trip,
+            keyframes_asked: self.keyframes_asked,
+            host: self.host.clone(),
+        }
+    }
+}
+
 /// Asks for keyframes, but not more than a few times a second: a keyframe
 /// takes a while to arrive, and every loss until then would ask again.
 #[derive(Default)]
@@ -432,14 +538,17 @@ struct KeyframeAsker {
 }
 
 impl KeyframeAsker {
-    fn ask(&mut self, control: &mpsc::UnboundedSender<ControlMessage>) {
+    /// Returns whether it asked.
+    fn ask(&mut self, control: &mpsc::UnboundedSender<ControlMessage>) -> bool {
         if self
             .last
-            .is_none_or(|last| last.elapsed() > Duration::from_millis(250))
+            .is_some_and(|last| last.elapsed() <= Duration::from_millis(250))
         {
-            self.last = Some(Instant::now());
-            let _ = control.send(ControlMessage::RequestKeyframe);
+            return false;
         }
+        self.last = Some(Instant::now());
+        let _ = control.send(ControlMessage::RequestKeyframe);
+        true
     }
 }
 
@@ -448,11 +557,13 @@ fn decode(
     latest: Arc<Latest>,
     control: mpsc::UnboundedSender<ControlMessage>,
     notify: Arc<dyn Fn(Event) + Send + Sync>,
+    collected: Arc<Mutex<Collected>>,
     software: bool,
 ) {
     let mut decoder = match crate::decode::open(software) {
         Ok((decoder, name)) => {
             println!("Video: {name}");
+            collected.lock().unwrap().decoder = name.to_string();
             decoder
         }
         Err(err) => {
@@ -460,12 +571,15 @@ fn decode(
             return;
         }
     };
-    let mut stats = Stats::new();
     for frame in frames {
         let started = Instant::now();
         match decoder.decode(&frame.data) {
             Ok(Some(picture)) => {
-                stats.add(started.elapsed(), &picture);
+                {
+                    let mut collected = collected.lock().unwrap();
+                    collected.decoded.add(frame.data.len(), started.elapsed());
+                    collected.size = (picture.width, picture.height);
+                }
                 if latest.put(frame.id, picture) {
                     notify(Event::Frame);
                 }
@@ -474,6 +588,7 @@ fn decode(
             Err(err) => {
                 eprintln!("could not decode frame {}: {err:#}", frame.id);
                 let _ = control.send(ControlMessage::RequestKeyframe);
+                collected.lock().unwrap().keyframes_asked += 1;
             }
         }
     }
@@ -533,38 +648,6 @@ fn is_at_or_after(id: u32, first: u32) -> bool {
     (id.wrapping_sub(first) as i32) >= 0
 }
 
-/// Prints frame rate and decode time every few seconds.
-struct Stats {
-    since: Instant,
-    frames: u32,
-    decode: Duration,
-}
-
-impl Stats {
-    fn new() -> Self {
-        Self {
-            since: Instant::now(),
-            frames: 0,
-            decode: Duration::ZERO,
-        }
-    }
-
-    fn add(&mut self, decode: Duration, picture: &Frame) {
-        self.frames += 1;
-        self.decode += decode;
-        let elapsed = self.since.elapsed();
-        if elapsed >= Duration::from_secs(5) {
-            println!(
-                "{}x{}: {:.1} fps, decode {:.1} ms",
-                picture.width,
-                picture.height,
-                self.frames as f64 / elapsed.as_secs_f64(),
-                self.decode.as_secs_f64() * 1000.0 / self.frames as f64,
-            );
-            *self = Self::new();
-        }
-    }
-}
 async fn read_message(recv: &mut quinn::RecvStream) -> anyhow::Result<ControlMessage> {
     let mut len = [0u8; 4];
     recv.read_exact(&mut len).await?;

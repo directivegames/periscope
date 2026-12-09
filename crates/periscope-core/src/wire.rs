@@ -68,6 +68,20 @@ pub struct CursorImage {
     pub rgba: Vec<u8>,
 }
 
+/// The host's side of the video, sent about once a second while a viewer
+/// is connected. See [`crate::stats`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostStats {
+    /// Frames encoded and sent each second.
+    pub fps: f32,
+    /// The mean time to encode one frame.
+    pub encode_ms: f32,
+    /// What the encoder gave each second.
+    pub bits_per_second: u64,
+    /// Which capture and encoder the host uses, as its log says.
+    pub encoder: String,
+}
+
 /// A message on the control stream.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlMessage {
@@ -131,6 +145,8 @@ pub enum ControlMessage {
     /// The viewer wants Ctrl+Alt+Del pressed on the host. Windows does not
     /// take it as ordinary keys.
     SecureAttention,
+    /// How the host's side of the video is doing.
+    HostStats(HostStats),
 }
 
 impl ControlMessage {
@@ -213,6 +229,13 @@ impl ControlMessage {
                 put_str(&mut out, text);
             }
             ControlMessage::SecureAttention => out.push(13),
+            ControlMessage::HostStats(stats) => {
+                out.push(14);
+                out.extend_from_slice(&stats.fps.to_le_bytes());
+                out.extend_from_slice(&stats.encode_ms.to_le_bytes());
+                out.extend_from_slice(&stats.bits_per_second.to_le_bytes());
+                put_str(&mut out, &stats.encoder);
+            }
         }
         let len = (out.len() - 4) as u32;
         out[..4].copy_from_slice(&len.to_le_bytes());
@@ -303,6 +326,19 @@ impl ControlMessage {
             },
             12 => ControlMessage::Clipboard { text: r.string()? },
             13 => ControlMessage::SecureAttention,
+            14 => {
+                let (fps, encode_ms) = (r.f32()?, r.f32()?);
+                ensure!(
+                    fps.is_finite() && fps >= 0.0 && encode_ms.is_finite() && encode_ms >= 0.0,
+                    "host stats of {fps} fps and {encode_ms} ms are out of range"
+                );
+                ControlMessage::HostStats(HostStats {
+                    fps,
+                    encode_ms,
+                    bits_per_second: r.u64()?,
+                    encoder: r.string()?,
+                })
+            }
             tag => bail!("unknown control message {tag}"),
         };
         ensure!(
@@ -415,6 +451,10 @@ impl Reader<'_> {
         Ok(u32::from_le_bytes(self.take()?))
     }
 
+    fn u64(&mut self) -> anyhow::Result<u64> {
+        Ok(u64::from_le_bytes(self.take()?))
+    }
+
     fn f32(&mut self) -> anyhow::Result<f32> {
         Ok(f32::from_le_bytes(self.take()?))
     }
@@ -494,6 +534,12 @@ mod tests {
             text: "copied ✂ text".into(),
         });
         round_trip(ControlMessage::SecureAttention);
+        round_trip(ControlMessage::HostStats(HostStats {
+            fps: 59.5,
+            encode_ms: 4.25,
+            bits_per_second: 14_500_000,
+            encoder: "DXGI and Media Foundation".into(),
+        }));
         round_trip(ControlMessage::Rejected {
             reason: "wrong code".into(),
         });
@@ -514,6 +560,19 @@ mod tests {
             usage: 0xE3,
             pressed: false,
         }));
+    }
+
+    #[test]
+    fn host_stats_that_are_not_numbers_are_refused() {
+        for fps in [f32::NAN, f32::INFINITY, -1.0] {
+            let message = ControlMessage::HostStats(HostStats {
+                fps,
+                encode_ms: 1.0,
+                bits_per_second: 0,
+                encoder: String::new(),
+            });
+            assert!(ControlMessage::decode(&message.encode()[4..]).is_err());
+        }
     }
 
     #[test]

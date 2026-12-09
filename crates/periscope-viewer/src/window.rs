@@ -4,11 +4,15 @@
 //! Inside the picture the local pointer takes the host pointer's shape, so it
 //! moves without waiting for the network. Elsewhere the host's pointer is
 //! drawn over the picture where the host says it is.
+//!
+//! The title shows the frame rate, bitrate and round trip. Ctrl+Alt+Shift+S
+//! shows or hides an overlay with more.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
+use periscope_core::stats::ViewerStats;
 use periscope_core::wire::{CursorImage, InputEvent, MouseButton, ScreenInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -17,8 +21,8 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Cursor, CursorIcon, CustomCursor, Icon, Window, WindowId};
 
-use crate::keymap;
 use crate::net::{Event, Frame, Latest, Session, StartOptions, Stream};
+use crate::{keymap, overlay};
 
 /// Opens the window and runs until it closes or the host goes away. With
 /// `screen`, asks the host for that screen first.
@@ -58,6 +62,8 @@ pub fn run(
         pressed: HashSet::new(),
         modifiers: ModifiersState::empty(),
         pointer: Pointer::default(),
+        stats: None,
+        show_stats: false,
         error: None,
     };
     // `exiting` closes the connection.
@@ -84,6 +90,9 @@ struct App {
     pressed: HashSet<u16>,
     modifiers: ModifiersState,
     pointer: Pointer,
+    /// The newest stats, and whether the overlay shows them.
+    stats: Option<Arc<ViewerStats>>,
+    show_stats: bool,
     error: Option<anyhow::Error>,
 }
 
@@ -115,14 +124,33 @@ impl App {
     }
 
     fn title(&self) -> String {
-        match self.screens.len() {
-            0 | 1 => format!("{} - Periscope", self.name),
-            n => format!(
-                "{} - screen {} of {n} - Periscope",
-                self.name,
-                self.current + 1
-            ),
+        let mut parts = vec![self.name.clone()];
+        if self.screens.len() > 1 {
+            parts.push(format!(
+                "screen {} of {}",
+                self.current + 1,
+                self.screens.len()
+            ));
         }
+        if let Some(stats) = &self.stats {
+            parts.extend(stats.summary());
+        }
+        parts.push("Periscope".into());
+        parts.join(" - ")
+    }
+
+    /// Draws the overlay again from the newest stats, or takes it away.
+    fn update_overlay(&mut self) {
+        let (Some(window), Some(gfx)) = (&self.window, &mut self.gfx) else {
+            return;
+        };
+        let scale = window.scale_factor() as f32;
+        let image = self.show_stats.then(|| match &self.stats {
+            Some(stats) => overlay::render(&stats.rows(), scale),
+            None => overlay::render(&[("Stats", "in a moment".into())], scale),
+        });
+        gfx.set_overlay(image.as_ref(), 12.0 * scale);
+        window.request_redraw();
     }
 
     fn set_shape(&mut self, event_loop: &ActiveEventLoop, image: &CursorImage) {
@@ -182,6 +210,20 @@ impl App {
         }
         if pressed && !repeat {
             self.stream.send_ctrl_alt_del();
+        }
+        true
+    }
+
+    /// Ctrl+Alt+Shift+S shows or hides the stats overlay. Returns whether
+    /// the key was used here, so it is not sent to the host.
+    fn stats_shortcut(&mut self, code: KeyCode, pressed: bool, repeat: bool) -> bool {
+        let wanted = ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SHIFT;
+        if !self.modifiers.contains(wanted) || code != KeyCode::KeyS {
+            return false;
+        }
+        if pressed && !repeat {
+            self.show_stats = !self.show_stats;
+            self.update_overlay();
         }
         true
     }
@@ -262,6 +304,15 @@ impl ApplicationHandler<Event> for App {
                     window.set_title(&self.title());
                 }
             }
+            Event::Stats(stats) => {
+                self.stats = Some(stats);
+                if let Some(window) = &self.window {
+                    window.set_title(&self.title());
+                }
+                if self.show_stats {
+                    self.update_overlay();
+                }
+            }
             Event::Closed(reason) => {
                 self.fail(
                     event_loop,
@@ -279,6 +330,8 @@ impl ApplicationHandler<Event> for App {
                     gfx.resize(size);
                 }
             }
+            // The overlay's text follows the window's scale.
+            WindowEvent::ScaleFactorChanged { .. } if self.show_stats => self.update_overlay(),
             WindowEvent::RedrawRequested => {
                 let frame = self.latest.take();
                 if let Some(gfx) = &mut self.gfx {
@@ -329,6 +382,7 @@ impl ApplicationHandler<Event> for App {
                 };
                 let pressed = event.state == ElementState::Pressed;
                 if self.screen_shortcut(code, pressed, event.repeat)
+                    || self.stats_shortcut(code, pressed, event.repeat)
                     || self.ctrl_alt_del_shortcut(code, pressed, event.repeat)
                 {
                     return;
@@ -367,6 +421,17 @@ struct Gfx {
     pointer: Option<PointerImage>,
     /// Where to draw the host's pointer, as a fraction of the screen.
     pointer_at: Option<(f32, f32)>,
+    /// The stats overlay, drawn with the pointer's pipeline at the top
+    /// right, `overlay_margin` pixels in from the corner.
+    overlay_rect: wgpu::Buffer,
+    overlay: Option<OverlayImage>,
+    overlay_margin: f32,
+}
+
+struct OverlayImage {
+    bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
 }
 
 struct PointerImage {
@@ -554,12 +619,16 @@ impl Gfx {
             multiview_mask: None,
             cache: None,
         });
-        let pointer_rect = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pointer rect"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let rect = |label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let pointer_rect = rect("pointer rect");
+        let overlay_rect = rect("overlay rect");
 
         Ok(Self {
             surface,
@@ -573,6 +642,9 @@ impl Gfx {
             pointer_rect,
             pointer: None,
             pointer_at: None,
+            overlay_rect,
+            overlay: None,
+            overlay_margin: 0.0,
         })
     }
 
@@ -583,16 +655,52 @@ impl Gfx {
             return;
         }
         let (width, height) = (image.width as u32, image.height as u32);
-        let texture = self.plane("pointer", width, height, wgpu::TextureFormat::Rgba8Unorm);
-        self.write_plane(&texture, &image.rgba, width, height, 4);
+        let bind_group = self.image("pointer", &self.pointer_rect, &image.rgba, width, height);
+        self.pointer = Some(PointerImage {
+            bind_group,
+            width: image.width,
+            height: image.height,
+            hot_x: image.hot_x,
+            hot_y: image.hot_y,
+        });
+    }
+
+    /// Shows `image` as the overlay, `margin` pixels in from the top right,
+    /// or takes the overlay away.
+    fn set_overlay(&mut self, image: Option<&overlay::Image>, margin: f32) {
+        self.overlay = image.map(|image| OverlayImage {
+            bind_group: self.image(
+                "overlay",
+                &self.overlay_rect,
+                &image.rgba,
+                image.width,
+                image.height,
+            ),
+            width: image.width,
+            height: image.height,
+        });
+        self.overlay_margin = margin;
+    }
+
+    /// An RGBA image for the pointer's pipeline, drawn where `rect` says.
+    fn image(
+        &self,
+        label: &str,
+        rect: &wgpu::Buffer,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> wgpu::BindGroup {
+        let texture = self.plane(label, width, height, wgpu::TextureFormat::Rgba8Unorm);
+        self.write_plane(&texture, rgba, width, height, 4);
         let view = texture.create_view(&Default::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pointer"),
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
             layout: &self.pointer_pipeline.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.pointer_rect.as_entire_binding(),
+                    resource: rect.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -603,14 +711,24 @@ impl Gfx {
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
             ],
-        });
-        self.pointer = Some(PointerImage {
-            bind_group,
-            width: image.width,
-            height: image.height,
-            hot_x: image.hot_x,
-            hot_y: image.hot_y,
-        });
+        })
+    }
+
+    /// The overlay's place in clip space: whole pixels at the top right.
+    fn overlay_quad(&self) -> Option<[f32; 4]> {
+        let image = self.overlay.as_ref()?;
+        let (tw, th) = (self.config.width as f32, self.config.height as f32);
+        let margin = self.overlay_margin.round();
+        let left = (tw - margin - image.width as f32).max(0.0);
+        let top = margin;
+        let right = left + image.width as f32;
+        let bottom = top + image.height as f32;
+        Some([
+            left / tw * 2.0 - 1.0,
+            1.0 - top / th * 2.0,
+            right / tw * 2.0 - 1.0,
+            1.0 - bottom / th * 2.0,
+        ])
     }
 
     /// Where to draw the host's pointer, or `None` to leave it out. Returns
@@ -781,6 +899,11 @@ impl Gfx {
             let bytes: Vec<u8> = quad.iter().flat_map(|v| v.to_ne_bytes()).collect();
             self.queue.write_buffer(&self.pointer_rect, 0, &bytes);
         }
+        let overlay = self.overlay_quad();
+        if let Some(quad) = &overlay {
+            let bytes: Vec<u8> = quad.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            self.queue.write_buffer(&self.overlay_rect, 0, &bytes);
+        }
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -807,6 +930,14 @@ impl Gfx {
                 let (w, h) = (self.config.width as f32, self.config.height as f32);
                 pass.set_viewport(0.0, 0.0, w, h, 0.0, 1.0);
                 pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+                pass.set_pipeline(&self.pointer_pipeline);
+                pass.set_bind_group(0, &image.bind_group, &[]);
+                pass.draw(0..4, 0..1);
+            }
+            if let (Some(_), Some(image)) = (overlay, &self.overlay) {
+                let (w, h) = (self.config.width, self.config.height);
+                pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, w, h);
                 pass.set_pipeline(&self.pointer_pipeline);
                 pass.set_bind_group(0, &image.bind_group, &[]);
                 pass.draw(0..4, 0..1);

@@ -54,6 +54,10 @@ pub const ASK_CODE: &str = "Pairing code, please";
 /// The line a session prints once it is through the handshake.
 pub const CONNECTED: &str = "Connected to ";
 
+/// The start of the line a session prints every second with its frame
+/// rate, bitrate and round trip, for its host's card.
+pub const STATS: &str = "Stats: ";
+
 /// The dark theme: GitHub Dark, the same colours as grit's.
 const THEMES: &str = include_str!("../resources/themes.json");
 const DARK_THEME: &str = "GitHub Dark";
@@ -203,6 +207,11 @@ enum News {
         input: ChildStdin,
     },
     Connected(String),
+    /// The session's frame rate, bitrate and round trip, every second.
+    Stats {
+        name: String,
+        text: String,
+    },
     Ended {
         target: Target,
         code: Option<i32>,
@@ -251,6 +260,9 @@ struct HostsWindow {
     trusted: TrustStore,
     recent: RecentHosts,
     sessions: HashMap<String, Session>,
+    /// What each connected session last said of its frame rate, bitrate
+    /// and round trip, by host name.
+    stats: HashMap<String, SharedString>,
     /// The host whose pairing code the dialog asks for.
     pairing: Option<String>,
     theme: ThemeChoice,
@@ -342,6 +354,7 @@ impl HostsWindow {
             trusted,
             recent,
             sessions: HashMap::new(),
+            stats: HashMap::new(),
             pairing: None,
             theme,
             error,
@@ -692,12 +705,16 @@ impl HostsWindow {
                 // It may have just paired: move it to the paired list.
                 self.reload();
             }
+            News::Stats { name, text } => {
+                self.stats.insert(name, text.into());
+            }
             News::Ended {
                 target,
                 code,
                 message,
             } => {
                 self.sessions.remove(&target.name);
+                self.stats.remove(&target.name);
                 self.reload();
                 // The host gave up waiting for the code, or the session
                 // failed: its dialog is no use any more.
@@ -1444,6 +1461,13 @@ fn start_session(target: &Target, news: UnboundedSender<News>) -> anyhow::Result
                     if line.starts_with(CONNECTED) {
                         let _ = news.unbounded_send(News::Connected(target.name.clone()));
                     }
+                    if let Some(text) = line.strip_prefix(STATS) {
+                        let _ = news.unbounded_send(News::Stats {
+                            name: target.name.clone(),
+                            text: text.to_string(),
+                        });
+                        continue;
+                    }
                     forgotten |= line.contains("has forgotten this viewer");
                     if line.starts_with(ASK_CODE)
                         && let Some(input) = stdin.take()
@@ -1655,9 +1679,10 @@ impl Render for HostsWindow {
         let others: Vec<AnyElement> = others
             .into_iter()
             .map(|(name, session)| {
-                let text = match session {
-                    Session::Connecting => format!("Connecting to {name}…"),
-                    Session::Connected => format!("Connected to {name}"),
+                let text = match (session, self.stats.get(name.as_str())) {
+                    (Session::Connecting, _) => format!("Connecting to {name}…"),
+                    (Session::Connected, Some(stats)) => format!("Connected to {name}  ·  {stats}"),
+                    (Session::Connected, None) => format!("Connected to {name}"),
                 };
                 h_flex()
                     .gap_2()
@@ -1862,6 +1887,20 @@ impl HostsWindow {
             .when_some(entry.mismatch.clone(), |el, mismatch| {
                 el.child(div().text_sm().text_color(theme.warning).child(mismatch))
             })
+            .when_some(
+                session
+                    .filter(|s| *s == Session::Connected)
+                    .and(self.stats.get(&entry.name).cloned()),
+                |el, stats| {
+                    el.child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.success)
+                            .truncate()
+                            .child(stats),
+                    )
+                },
+            )
             .child(
                 h_flex()
                     .gap_2()

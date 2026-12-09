@@ -14,7 +14,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use periscope_core::stats::{self, Totals};
 use periscope_core::video::{EncodedFrame, packetize};
+use periscope_core::wire::{ControlMessage, HostStats};
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::screens::Screen;
 
@@ -94,16 +97,18 @@ impl Capture {
     /// closes. Runs on its own thread: it blocks. An error means the
     /// capture is broken and must be opened again.
     /// Frame ids come from `ids`, so they keep rising when the viewer
-    /// switches screens and the stream starts again.
+    /// switches screens and the stream starts again. `HostStats` go to
+    /// `out` about once a second.
     pub fn stream(
         &mut self,
         conn: &quinn::Connection,
         want_keyframe: &AtomicBool,
         stop: &AtomicBool,
         ids: &AtomicU32,
+        out: &UnboundedSender<ControlMessage>,
     ) -> anyhow::Result<()> {
         self.source.start()?;
-        let result = self.stream_started(conn, want_keyframe, stop, ids);
+        let result = self.stream_started(conn, want_keyframe, stop, ids, out);
         self.source.stop();
         result
     }
@@ -114,8 +119,9 @@ impl Capture {
         want_keyframe: &AtomicBool,
         stop: &AtomicBool,
         ids: &AtomicU32,
+        out: &UnboundedSender<ControlMessage>,
     ) -> anyhow::Result<()> {
-        let mut stats = Stats::new();
+        let mut stats = Stats::new(self.source.describe());
 
         while !stop.load(Ordering::Relaxed) {
             // The desktop sends no frames while nothing changes, so wake now
@@ -141,6 +147,7 @@ impl Capture {
                 }
                 stats.add(frame.took, encoded.data.len(), frame.width, frame.height);
             }
+            stats.report(out);
         }
         Ok(())
     }
@@ -154,9 +161,10 @@ pub fn spawn(
     want_keyframe: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     ids: Arc<AtomicU32>,
+    out: UnboundedSender<ControlMessage>,
 ) -> std::thread::JoinHandle<Option<Capture>> {
     std::thread::spawn(
-        move || match capture.stream(&conn, &want_keyframe, &stop, &ids) {
+        move || match capture.stream(&conn, &want_keyframe, &stop, &ids, &out) {
             Ok(()) => Some(capture),
             Err(err) => {
                 eprintln!("video stopped: {err:#}");
@@ -167,38 +175,63 @@ pub fn spawn(
     )
 }
 
-/// Prints frame rate, encode time and bitrate every few seconds.
+/// How often the log gets a line about the video.
+const LOG_PERIOD: Duration = Duration::from_secs(5);
+
+/// Sends the viewer frame rate, encode time and bitrate every second, and
+/// prints them every few seconds while frames are sent.
 struct Stats {
-    since: Instant,
-    frames: u32,
-    bytes: usize,
-    encode: Duration,
+    encoder: String,
+    totals: Totals,
+    size: (u32, u32),
+    sent: (Instant, Totals),
+    logged: (Instant, Totals),
 }
 
 impl Stats {
-    fn new() -> Self {
+    fn new(encoder: String) -> Self {
+        let now = Instant::now();
         Self {
-            since: Instant::now(),
-            frames: 0,
-            bytes: 0,
-            encode: Duration::ZERO,
+            encoder,
+            totals: Totals::default(),
+            size: (0, 0),
+            sent: (now, Totals::default()),
+            logged: (now, Totals::default()),
         }
     }
 
     fn add(&mut self, encode: Duration, bytes: usize, width: u32, height: u32) {
-        self.frames += 1;
-        self.bytes += bytes;
-        self.encode += encode;
-        let elapsed = self.since.elapsed();
-        if elapsed >= Duration::from_secs(5) {
-            let secs = elapsed.as_secs_f64();
-            println!(
-                "{width}x{height}: {:.1} fps, encode {:.1} ms, {:.1} Mbit/s",
-                self.frames as f64 / secs,
-                self.encode.as_secs_f64() * 1000.0 / self.frames as f64,
-                self.bytes as f64 * 8.0 / secs / 1e6,
-            );
-            *self = Self::new();
+        self.totals.add(bytes, encode);
+        self.size = (width, height);
+    }
+
+    fn report(&mut self, out: &UnboundedSender<ControlMessage>) {
+        let now = Instant::now();
+        let since_sent = now - self.sent.0;
+        if since_sent >= stats::PERIOD {
+            let rates = self.totals.rates_since(&self.sent.1, since_sent);
+            let _ = out.send(ControlMessage::HostStats(HostStats {
+                fps: rates.fps,
+                encode_ms: rates.busy_per_frame.as_secs_f32() * 1000.0,
+                bits_per_second: rates.bits_per_second,
+                encoder: self.encoder.clone(),
+            }));
+            self.sent = (now, self.totals);
+        }
+        let since_logged = now - self.logged.0;
+        if since_logged >= LOG_PERIOD {
+            // A still screen sends nothing, and needs no line.
+            if self.totals.frames != self.logged.1.frames {
+                let rates = self.totals.rates_since(&self.logged.1, since_logged);
+                let (width, height) = self.size;
+                println!(
+                    "{width}x{height}: {:.1} fps, encode {}, {}",
+                    rates.fps,
+                    stats::milliseconds(rates.busy_per_frame),
+                    stats::bitrate(rates.bits_per_second),
+                );
+            }
+            self.logged = (now, self.totals);
         }
     }
 }

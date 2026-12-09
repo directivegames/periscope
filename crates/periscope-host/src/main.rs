@@ -506,6 +506,7 @@ async fn serve(
         &screens[current],
         &conn,
         &ids,
+        &out,
     )?);
     let input =
         (!options.view_only).then(|| input::spawn(rect.clone(), host.asked_for_input.clone()));
@@ -562,7 +563,7 @@ async fn serve(
                 });
                 current = index;
                 *rect.lock().unwrap() = screens[index].rect;
-                match Video::start(captures, options, &screens[index], &conn, &ids) {
+                match Video::start(captures, options, &screens[index], &conn, &ids, &out) {
                     Ok(started) => video = Some(started),
                     Err(err) => break Err(err),
                 }
@@ -612,6 +613,7 @@ impl Video {
         screen: &screens::Screen,
         conn: &quinn::Connection,
         ids: &Arc<AtomicU32>,
+        out: &tokio::sync::mpsc::UnboundedSender<ControlMessage>,
     ) -> anyhow::Result<Self> {
         let name = screen.info.name.clone();
         let capture = match captures.remove(&name) {
@@ -627,6 +629,7 @@ impl Video {
             want_keyframe.clone(),
             stop.clone(),
             ids.clone(),
+            out.clone(),
         );
         Ok(Self {
             name,

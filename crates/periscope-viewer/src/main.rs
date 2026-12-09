@@ -19,6 +19,7 @@ mod keymap;
 #[cfg(windows)]
 mod mf_decode;
 mod net;
+mod overlay;
 mod service;
 mod update;
 mod window;
@@ -76,6 +77,7 @@ fn parse_args() -> anyhow::Result<Options> {
             software: false,
             clipboard: true,
             ctrl_alt_del: false,
+            stats_every_second: false,
         },
         forget_hosts: false,
         from_list: false,
@@ -97,7 +99,10 @@ fn parse_args() -> anyhow::Result<Options> {
                 options.every = Some(Duration::from_secs_f64(secs));
             }
             "--forget-hosts" => options.forget_hosts = true,
-            "--from-list" => options.from_list = true,
+            "--from-list" => {
+                options.from_list = true;
+                options.start.stats_every_second = true;
+            }
             // Any argument means no window; this one is for when there is
             // no other.
             "--find" => {}
@@ -381,6 +386,7 @@ fn wait_for_picture(
                 }
             }
             Ok(net::Event::ScreenChanged(_)) => switching = false,
+            Ok(net::Event::Stats(_)) => {}
             Ok(net::Event::CursorShape(image)) => pointer.image = Some(image),
             Ok(net::Event::CursorPosition { x, y, visible }) => {
                 pointer.at = visible.then_some((x, y));

@@ -34,6 +34,7 @@ In a session:
 
 - **Ctrl+Alt+Shift+1** to **9** switch between the host's screens.
 - **Ctrl+Alt+End** presses Ctrl+Alt+Del on the host (Windows, with the service).
+- **Ctrl+Alt+Shift+S** shows or hides the stats: frame rate, bitrate, encode and decode times, and round trip. The window's title and the host's card in the list show the frame rate, bitrate and round trip all the time.
 - Text, pictures and files you copy on one computer can be pasted on the other. Files are sent as soon as you copy them, so a big one takes a moment to arrive before it can be pasted.
 - Between a Mac and Windows, Ctrl and Command are swapped, so shortcuts stay where your fingers expect them: Ctrl+C on a Windows viewer is Command+C on the Mac, and Command+C on a Mac viewer is Ctrl+C on Windows.
 
