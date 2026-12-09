@@ -2,6 +2,14 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## Unreleased
+
+- The viewer opens a window that lists the hosts it has paired with and the ones on the network. Each shows whether it is online, in use or offline, its screens and when you last used it. Connect, Pair (with the code in a dialog) and Forget are buttons, and an address typed in the search box reaches a host that is not listed.
+- Hosts announce their system, their number of screens, whether they run as a service, and whether a viewer is connected.
+- The host's `--name` sets the name viewers list.
+- A host that does not answer fails after 8 seconds, with a hint about the firewall, instead of 30.
+- `periscope --find` connects to a host on the LAN without the list, as `periscope` with no arguments used to.
+
 ## 0.1.0 (2026-12-09)
 
 The first release: a remote desktop for your local network, for Windows and macOS.

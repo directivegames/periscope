@@ -8,6 +8,7 @@
 pub mod clipboard;
 pub mod cursor;
 pub mod h264;
+pub mod hosts;
 pub mod identity;
 pub mod keys;
 pub mod pairing;

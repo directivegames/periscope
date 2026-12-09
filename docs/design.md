@@ -24,6 +24,7 @@ viewer: input --------> QUIC control stream ----------> host: inject input
 | Clipboard | | | `arboard`, polled; on Windows, read only when `GetClipboardSequenceNumber` changes |
 | Decode | Media Foundation's H.264 decoder with DXVA | VideoToolbox (not done yet) | `windows`; `openh264` everywhere else |
 | Viewer window | | | `winit` + `wgpu`; NV12 to colour in the shader |
+| Host list | | | GPUI and GPUI Kit (`gpui-kit`), as in grit. See "The host list" below. |
 | Pairing | | | QUIC TLS with a self-signed certificate per machine on both sides, a six-digit code through SPAKE2 (`spake2`), then both fingerprints are kept. See "Pairing" below. |
 
 ## The wire
@@ -78,6 +79,7 @@ The mDNS announcement carries the host's fingerprint, so the viewer can list pai
 4. **Done.** Clipboard, several monitors, cursor channel. See "Step 4 results" below.
 5. Running as a service: secure desktop on Windows, login screen on macOS. **Done on Windows**, see "Step 5 results" below. Left: macOS.
 6. **Done.** Installers and updates. See "Releases and updates" below.
+7. **Done.** A window that lists the hosts. See "The host list" below.
 
 ## Step 1 results
 
@@ -180,6 +182,17 @@ Checked with the service installed and accepting input: `--ctrl-alt-del` brought
 Not checked yet: clicking on the secure desktop from a viewer (the tests sent no mouse input), switching users, the login screen after a restart before anyone signs in, and a viewer on another machine through the firewall rule.
 
 **macOS.** [platform/macos/com.periscope.host.plist](../platform/macos/com.periscope.host.plist) is a launchd agent for `/Library/LaunchAgents`, loaded both at the login window (as root) and in each user's session. Not tested: nobody has run periscope on a Mac yet.
+
+## The host list
+
+`periscope` with no arguments opens a GPUI window (`hosts_window.rs`) with the hosts this viewer has paired with and the others on the network. It browses mDNS on a thread of its own the whole time it is open (`discover::watch`). The logic that does not draw, putting the three sources together, sorting, the search and the wording, is in `periscope_core::hosts`, with tests.
+
+- **What a host announces.** Besides its port, the host's mDNS TXT record has `version`, `fp` (its fingerprint), `os`, `screens`, `service` and `busy`. It registers again with `busy=1` while a viewer is connected and `busy=0` after, and mDNS passes the change on, so the list shows "In use". Hosts from 0.1.0 announce only `version` and `fp`; the list shows what it has.
+- **Paired hosts** come from `trusted-hosts.txt`. The viewer also keeps `recent-hosts.txt`: the fingerprint, last address, time and number of screens of each host it connected to. So a paired host that is switched off still shows, as offline, with when it was last used. Hosts are matched by fingerprint, never by name. The list reads both files again whenever mDNS asks the network again, so a pairing made in a terminal shows up too.
+- **Addresses.** A host answers on every network it has. The list prefers 192.168, then 10, then other addresses, then 172.16/12 (Docker, WSL and Hyper-V), link-local and loopback last (`hosts::address_rank`).
+- **Sessions run in their own process.** GPUI and winit each want the main thread's event loop, so they cannot share a process. Connect starts `periscope ADDR --from-list --name NAME`, which opens the usual session window. A session from the list never reads the console. If it needs a pairing code it was not given it exits with code 3, and the list asks for the code and starts it again with `--code`. It prints `Connected to NAME` once through the handshake; the list shows its last line of errors if it fails. A session that crashes cannot take the list with it.
+- **Updates** are checked by the list, not by the sessions it starts. A downloaded Windows setup runs when the list closes.
+- **Windows:** a release build of the viewer is a GUI program, so starting it opens no console. With arguments it attaches to the console it was started from, if its output is not already going somewhere, as grit does.
 
 ## Releases and updates
 

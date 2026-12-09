@@ -1,0 +1,970 @@
+//! The viewer's window when it starts without an address: the hosts it has
+//! paired with and the ones on the network, to pick one to connect to.
+//!
+//! Built with GPUI Kit, like grit. Each session runs in a process of its
+//! own (this program with the host's address, see `main`), which opens the
+//! video window: the list stays responsive, and a session that fails cannot
+//! take the list with it. The list hears back from the session through its
+//! exit code and its output.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use futures::StreamExt as _;
+use futures::channel::mpsc::{UnboundedSender, unbounded};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use periscope_core::hosts::{self, Entry, RecentHosts, Seen, Status};
+use periscope_core::identity::Fingerprint;
+use periscope_core::trust::TrustStore;
+
+use crate::discover::{self, Change};
+use crate::update::{self, Updates};
+
+/// Sends the pair dialog's code; false while the code is not six digits.
+type Submit = dyn Fn(&mut Window, &mut App) -> bool;
+
+/// The exit code of a session that needs a pairing code it was not given.
+pub const NEEDS_CODE: i32 = 3;
+
+/// The line a session prints once it is through the handshake.
+pub const CONNECTED: &str = "Connected to ";
+
+/// Opens the window and runs until it closes.
+pub fn run(dir: PathBuf, me: String) {
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let bounds = Bounds::centered(None, size(px(1000.), px(720.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(420.), px(360.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("periscope".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| HostsWindow::new(dir, me, window, cx))
+            })
+            .expect("could not open the periscope window");
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+        });
+}
+
+/// A host to connect to: its name for the list and the session's title,
+/// and its address.
+#[derive(Clone)]
+struct Target {
+    name: String,
+    addr: String,
+}
+
+/// A session this window started, by host name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Session {
+    Connecting,
+    Connected,
+}
+
+/// What a session's process says.
+enum News {
+    Connected(String),
+    Ended {
+        target: Target,
+        code: Option<i32>,
+        /// The last line of its errors.
+        message: String,
+        /// The host said it no longer knows this viewer.
+        forgotten: bool,
+    },
+}
+
+struct HostsWindow {
+    dir: PathBuf,
+    /// This machine's name and fingerprint, for the footer.
+    me: SharedString,
+    search: Entity<InputState>,
+    query: String,
+    seen: Vec<Seen>,
+    trusted: TrustStore,
+    recent: RecentHosts,
+    sessions: HashMap<String, Session>,
+    error: Option<SharedString>,
+    update_note: Option<SharedString>,
+    news: UnboundedSender<News>,
+    /// Downloaded updates wait here to be installed when the window closes.
+    updates: Option<Updates>,
+    _browse: Option<Task<()>>,
+    _tasks: Vec<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl HostsWindow {
+    fn new(dir: PathBuf, me: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Find a host, or type its address (192.168.1.20)")
+        });
+        let mut subscriptions = vec![cx.subscribe_in(
+            &search,
+            window,
+            |this: &mut Self, search, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.query = search.read(cx).value().to_string();
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.connect_to_typed(window, cx),
+                _ => {}
+            },
+        )];
+        // A damaged list of paired hosts is shown, not fixed: the window
+        // goes on with an empty one that is never saved over it.
+        let mut error = None;
+        let trusted = TrustStore::load(&dir.join("trusted-hosts.txt")).unwrap_or_else(|err| {
+            error = Some(format!("{err:#}").into());
+            TrustStore::load(&dir.join("trusted-hosts.unread.txt")).expect("an empty list")
+        });
+        let recent = RecentHosts::load(&dir.join("recent-hosts.txt")).unwrap_or_else(|err| {
+            error = Some(format!("{err:#}").into());
+            RecentHosts::load(&dir.join("recent-hosts.unread.txt")).expect("an empty list")
+        });
+
+        let (news, mut news_rx) = unbounded::<News>();
+        let (notes, mut notes_rx) = unbounded::<String>();
+        let updates = update::start(move |note| {
+            let _ = notes.unbounded_send(note);
+        });
+        let tasks = vec![
+            cx.spawn_in(window, async move |this, cx| {
+                while let Some(news) = news_rx.next().await {
+                    if this
+                        .update_in(cx, |this, window, cx| this.on_news(news, window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }),
+            cx.spawn(async move |this, cx| {
+                while let Some(note) = notes_rx.next().await {
+                    let shown = this.update(cx, |this, cx| {
+                        this.update_note = Some(note.into());
+                        cx.notify();
+                    });
+                    if shown.is_err() {
+                        break;
+                    }
+                }
+            }),
+        ];
+
+        let mut this = Self {
+            dir,
+            me: me.into(),
+            search,
+            query: String::new(),
+            seen: Vec::new(),
+            trusted,
+            recent,
+            sessions: HashMap::new(),
+            error,
+            update_note: None,
+            news,
+            updates,
+            _browse: None,
+            _tasks: tasks,
+            _subscriptions: Vec::new(),
+        };
+        // A downloaded update installs as the window closes.
+        subscriptions.push(cx.on_app_quit(|this, _| {
+            if let Some(updates) = this.updates.take() {
+                updates.finish();
+            }
+            async {}
+        }));
+        this._subscriptions = subscriptions;
+        this.browse(cx);
+        this
+    }
+
+    /// Starts looking for hosts afresh. The old search's thread stops when
+    /// it next hears from mDNS and finds no one listening.
+    fn browse(&mut self, cx: &mut Context<Self>) {
+        self.seen.clear();
+        let (tx, mut rx) = unbounded::<Change>();
+        let spawned = std::thread::Builder::new()
+            .name("mdns".into())
+            .spawn(move || discover::watch(|change| tx.unbounded_send(change).is_ok()));
+        if let Err(err) = spawned {
+            self.error = Some(format!("Could not look for hosts: {err}").into());
+        }
+        self._browse = Some(cx.spawn(async move |this, cx| {
+            while let Some(change) = rx.next().await {
+                let alive = this.update(cx, |this, cx| {
+                    match change {
+                        Change::Found(host) => {
+                            this.seen.retain(|s| s.name != host.name);
+                            this.seen.push(host);
+                        }
+                        Change::Gone(name) => this.seen.retain(|s| s.name != name),
+                        // A terminal or another window may have paired
+                        // or connected meanwhile: the files are small.
+                        Change::Asked => this.reload(),
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    /// Reads the paired and recent hosts again, after a session may have
+    /// changed them.
+    fn reload(&mut self) {
+        if let Ok(trusted) = TrustStore::load(&self.dir.join("trusted-hosts.txt")) {
+            self.trusted = trusted;
+        }
+        if let Ok(recent) = RecentHosts::load(&self.dir.join("recent-hosts.txt")) {
+            self.recent = recent;
+        }
+    }
+
+    fn connect_to_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.query.trim().to_string();
+        if hosts::looks_like_address(&text) {
+            self.connect(
+                Target {
+                    name: text.clone(),
+                    addr: text,
+                },
+                None,
+                window,
+                cx,
+            );
+        }
+    }
+
+    /// Starts a session with `target` in a process of its own.
+    fn connect(
+        &mut self,
+        target: Target,
+        code: Option<String>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sessions.contains_key(&target.name) {
+            return;
+        }
+        self.error = None;
+        match start_session(&target, code.as_deref(), self.news.clone()) {
+            Ok(()) => {
+                self.sessions.insert(target.name, Session::Connecting);
+            }
+            Err(err) => {
+                self.error = Some(format!("Could not start the session: {err:#}").into());
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_news(&mut self, news: News, window: &mut Window, cx: &mut Context<Self>) {
+        match news {
+            News::Connected(name) => {
+                self.sessions.insert(name, Session::Connected);
+                // It may have just paired: move it to the paired list.
+                self.reload();
+            }
+            News::Ended {
+                target,
+                code,
+                message,
+                forgotten,
+            } => {
+                self.sessions.remove(&target.name);
+                self.reload();
+                match code {
+                    Some(0) => {}
+                    Some(NEEDS_CODE) => {
+                        let note = if forgotten {
+                            Some(format!(
+                                "{} has forgotten this viewer, so the two must pair again.",
+                                target.name
+                            ))
+                        } else {
+                            None
+                        };
+                        self.ask_code(target, note, window, cx);
+                    }
+                    _ => {
+                        self.error = Some(failure(&target.name, &message).into());
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Asks for the code `target` shows, then connects with it.
+    fn ask_code(
+        &mut self,
+        target: Target,
+        note: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Six-digit code"));
+        let this = cx.entity().downgrade();
+        let submit: Rc<Submit> = {
+            let (input, target) = (input.clone(), target.clone());
+            Rc::new(move |window, cx| {
+                let code: String = input
+                    .read(cx)
+                    .value()
+                    .chars()
+                    .filter(char::is_ascii_digit)
+                    .collect();
+                if code.len() != 6 {
+                    return false;
+                }
+                let target = target.clone();
+                let _ = this.update(cx, |this, cx| this.connect(target, Some(code), window, cx));
+                true
+            })
+        };
+        let first = Cell::new(true);
+        let title: SharedString = format!("Pair with {}", target.name).into();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                input.update(cx, |input, cx| input.focus(window, cx));
+            }
+            let muted = cx.theme().muted_foreground;
+            let (on_ok, on_click) = (submit.clone(), submit.clone());
+            dialog
+                .title(title.clone())
+                .w(px(440.))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .when_some(note.clone(), |el, note| {
+                            el.child(div().text_sm().child(note))
+                        })
+                        .child(div().text_sm().child(
+                            "Type the six-digit code the host shows. For a host that runs as a service, an administrator gets it with: periscope-host service code",
+                        ))
+                        .child(Input::new(&input).large())
+                        .child(div().text_xs().text_color(muted).child(
+                            "After this the two remember each other. A paired host that asks for a code again is a warning sign.",
+                        )),
+                )
+                .on_ok(move |_, window, cx| on_ok(window, cx))
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("pair-cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("pair-ok")
+                                .label("Pair and connect")
+                                .primary()
+                                .on_click(move |_, window, cx| {
+                                    if on_click(window, cx) {
+                                        window.close_dialog(cx);
+                                    }
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// Asks before forgetting a paired host, then forgets it.
+    fn forget(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(fingerprint) = entry.fingerprint else {
+            return;
+        };
+        let this = cx.entity().downgrade();
+        let name = entry.name.clone();
+        let body: SharedString =
+            format!("Connecting to {name} again will need the code it shows.").into();
+        let title: SharedString = format!("Forget {name}?").into();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert.title(title.clone()).description(body.clone()).footer(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("forget-cancel")
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("forget-ok")
+                            .label("Forget")
+                            .with_variant(ButtonVariant::Danger)
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let _ =
+                                    this.update(cx, |this, cx| this.forget_now(fingerprint, cx));
+                            }),
+                    ),
+            )
+        });
+    }
+
+    fn forget_now(&mut self, fingerprint: Fingerprint, cx: &mut Context<Self>) {
+        let result = self
+            .trusted
+            .remove(fingerprint)
+            .and_then(|_| self.recent.forget(fingerprint));
+        if let Err(err) = result {
+            self.error = Some(format!("Could not forget the host: {err:#}").into());
+        }
+        cx.notify();
+    }
+}
+
+/// Starts this program as a session with `target`, and a thread that
+/// reports what it says on `news`.
+fn start_session(
+    target: &Target,
+    code: Option<&str>,
+    news: UnboundedSender<News>,
+) -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut command = Command::new(exe);
+    command
+        .arg(&target.addr)
+        .args(["--from-list", "--name", &target.name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(code) = code {
+        command.args(["--code", code]);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // A development build is a console program: no console window.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let target = target.clone();
+    std::thread::Builder::new()
+        .name("session".into())
+        .spawn(move || {
+            let errors = std::thread::spawn(move || {
+                let mut text = String::new();
+                if let Some(mut stderr) = stderr {
+                    let _ = stderr.read_to_string(&mut text);
+                }
+                text
+            });
+            let mut forgotten = false;
+            if let Some(stdout) = stdout {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if line.starts_with(CONNECTED) {
+                        let _ = news.unbounded_send(News::Connected(target.name.clone()));
+                    }
+                    forgotten |= line.contains("has forgotten this viewer");
+                }
+            }
+            let code = child.wait().ok().and_then(|status| status.code());
+            let text = errors.join().unwrap_or_default();
+            let message = text
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or_default()
+                .trim_start_matches("periscope: ")
+                .to_string();
+            let _ = news.unbounded_send(News::Ended {
+                target,
+                code,
+                message,
+                forgotten,
+            });
+        })?;
+    Ok(())
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl Render for HostsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let list = hosts::host_list(
+            &self.seen,
+            self.trusted.peers(),
+            self.recent.hosts(),
+            &self.query,
+        );
+        let theme = cx.theme().clone();
+        let typed_address = hosts::looks_like_address(&self.query);
+        let now = now();
+
+        let header = h_flex()
+            .px_6()
+            .py_3()
+            .gap_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::Telescope)
+                            .text_color(theme.primary)
+                            .large(),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .child("periscope"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Looking for hosts on this network"),
+            )
+            .child(
+                Button::new("look-again")
+                    .icon(IconName::RefreshCw)
+                    .ghost()
+                    .tooltip("Look again")
+                    .on_click(cx.listener(|this, _, _, cx| this.browse(cx))),
+            );
+
+        let search = h_flex()
+            .gap_2()
+            .child(
+                div().flex_1().child(
+                    Input::new(&self.search)
+                        .large()
+                        .prefix(Icon::new(IconName::Search).text_color(theme.muted_foreground))
+                        .cleanable(true),
+                ),
+            )
+            .child(
+                Button::new("connect-typed")
+                    .label("Connect to address")
+                    .primary()
+                    .large()
+                    .disabled(!typed_address)
+                    .on_click(cx.listener(|this, _, window, cx| this.connect_to_typed(window, cx))),
+            );
+
+        let paired_cards: Vec<AnyElement> = list
+            .paired
+            .iter()
+            .enumerate()
+            .map(|(ix, entry)| self.paired_card(ix, entry, now, cx).into_any_element())
+            .collect();
+        let found_rows: Vec<AnyElement> = list
+            .found
+            .iter()
+            .enumerate()
+            .map(|(ix, entry)| self.found_card(ix, entry, cx).into_any_element())
+            .collect();
+        // Sessions with an address typed in have no card: say how they go.
+        let listed = |name: &String| {
+            list.paired
+                .iter()
+                .chain(&list.found)
+                .any(|e| &e.name == name)
+        };
+        let mut others: Vec<(&String, &Session)> = self
+            .sessions
+            .iter()
+            .filter(|(name, _)| !listed(name))
+            .collect();
+        others.sort_by_key(|(name, _)| name.as_str());
+        let others: Vec<AnyElement> = others
+            .into_iter()
+            .map(|(name, session)| {
+                let text = match session {
+                    Session::Connecting => format!("Connecting to {name}…"),
+                    Session::Connected => format!("Connected to {name}"),
+                };
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .when(*session == Session::Connecting, |el| {
+                        el.child(Spinner::new().small())
+                    })
+                    .child(text)
+                    .into_any_element()
+            })
+            .collect();
+        let no_paired = paired_cards.is_empty();
+        let no_found = found_rows.is_empty();
+
+        let body = v_flex()
+            .w_full()
+            .max_w(px(1100.))
+            .mx_auto()
+            .px_6()
+            .py_5()
+            .gap_6()
+            .child(search)
+            .children(others)
+            .when_some(self.error.clone(), |el, error| {
+                el.child(
+                    h_flex()
+                        .gap_3()
+                        .px_4()
+                        .py_3()
+                        .rounded_lg()
+                        .bg(theme.danger.opacity(0.1))
+                        .border_1()
+                        .border_color(theme.danger.opacity(0.4))
+                        .child(div().flex_1().text_sm().child(error))
+                        .child(
+                            Button::new("dismiss-error")
+                                .label("Dismiss")
+                                .ghost()
+                                .small()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .child(section(
+                "Paired",
+                "Connect without a code",
+                if no_paired {
+                    vec![empty_note(
+                        if self.query.trim().is_empty() {
+                            "No paired hosts yet. Pair with a host below, and it shows up here."
+                        } else {
+                            "No paired hosts match."
+                        },
+                        &theme,
+                    )]
+                } else {
+                    paired_cards
+                },
+                &theme,
+            ))
+            .child(section(
+                "Found on this network",
+                "Pair once with the code the host shows",
+                if no_found {
+                    vec![empty_note(
+                        "No other hosts found yet. Start periscope-host on the machine to control.",
+                        &theme,
+                    )]
+                } else {
+                    found_rows
+                },
+                &theme,
+            ))
+            .child(div().text_sm().text_color(theme.muted_foreground).child(
+                "Not listed? The host may be on another network, or its firewall may block UDP port 47800. Type its address above.",
+            ));
+
+        let footer = h_flex()
+            .px_6()
+            .py_2()
+            .gap_4()
+            .justify_between()
+            .border_t_1()
+            .border_color(theme.border)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(self.me.clone())
+            .child(match &self.update_note {
+                Some(note) => note.clone(),
+                None => format!("periscope {}", env!("CARGO_PKG_VERSION")).into(),
+            });
+
+        let _ = window;
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(header)
+            .child(div().id("hosts").flex_1().overflow_y_scroll().child(body))
+            .child(footer)
+    }
+}
+
+impl HostsWindow {
+    fn paired_card(
+        &self,
+        ix: usize,
+        entry: &Entry,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let session = self.sessions.get(&entry.name).copied();
+        let status = match (session, entry.status) {
+            (Some(Session::Connecting), _) => Tag::info().child("Connecting"),
+            (Some(Session::Connected), _) => Tag::primary().child("Connected"),
+            (None, Status::Online) => Tag::success().child("Online"),
+            (None, Status::InUse) => Tag::warning().child("In use"),
+            (None, Status::Offline) => Tag::secondary().child("Offline"),
+        };
+        let mut facts: Vec<String> = Vec::new();
+        if let Some(n) = entry.screens {
+            facts.push(hosts::screens_label(n));
+        }
+        if let Some(used) = entry.used {
+            facts.push(hosts::last_used(now, used));
+        }
+        if entry.service {
+            facts.push("Runs as a service".into());
+        }
+        let target = entry.addr.map(|addr| Target {
+            name: entry.name.clone(),
+            addr: addr.to_string(),
+        });
+        let can_connect = entry.status == Status::Online && session.is_none() && target.is_some();
+        let why = match (session, entry.status) {
+            (Some(_), _) => None,
+            (None, Status::InUse) => Some("Another viewer is connected"),
+            (None, Status::Offline) => Some("Not on the network"),
+            _ => None,
+        };
+        let forget_entry = entry.clone();
+        card(&theme)
+            .when(entry.status == Status::Offline, |el| el.opacity(0.75))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(os_icon(entry.os.as_deref(), &theme))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(entry.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(subtitle(entry)),
+                            ),
+                    )
+                    .child(status.small()),
+            )
+            .when(!facts.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(facts.join("  ·  ")),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new(SharedString::from(format!("connect-{ix}")))
+                            .label("Connect")
+                            .primary()
+                            .loading(session == Some(Session::Connecting))
+                            .disabled(!can_connect)
+                            .when_some(why, |b, why| b.tooltip(why))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(target) = target.clone() {
+                                    this.connect(target, None, window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("forget-{ix}")))
+                            .label("Forget")
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.forget(&forget_entry, window, cx)
+                            })),
+                    ),
+            )
+    }
+
+    fn found_card(&self, ix: usize, entry: &Entry, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let session = self.sessions.get(&entry.name).copied();
+        let target = entry.addr.map(|addr| Target {
+            name: entry.name.clone(),
+            addr: addr.to_string(),
+        });
+        let busy = entry.status == Status::InUse;
+        card(&theme).child(
+            h_flex()
+                .gap_3()
+                .child(os_icon(entry.os.as_deref(), &theme))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(entry.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(subtitle(entry)),
+                        ),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("pair-{ix}")))
+                        .label("Pair")
+                        .outline()
+                        .loading(session.is_some())
+                        .disabled(session.is_some() || busy || target.is_none())
+                        .when(busy, |b| b.tooltip("Another viewer is connected"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(target) = target.clone() {
+                                this.ask_code(target, None, window, cx);
+                            }
+                        })),
+                ),
+        )
+    }
+}
+
+/// What the window says when a session ends with an error.
+fn failure(name: &str, message: &str) -> String {
+    if message.is_empty() {
+        format!("The session with {name} stopped.")
+    } else if message.starts_with("could not") {
+        // It already says what failed.
+        let mut text = message.to_string();
+        text[..1].make_ascii_uppercase();
+        text
+    } else {
+        format!("Could not connect to {name}: {message}")
+    }
+}
+
+/// "Windows  ·  192.168.1.20".
+fn subtitle(entry: &Entry) -> String {
+    let mut parts = Vec::new();
+    if let Some(os) = &entry.os {
+        parts.push(hosts::os_label(os).to_string());
+    }
+    if let Some(addr) = entry.addr {
+        parts.push(addr.ip().to_string());
+    }
+    parts.join("  ·  ")
+}
+
+fn card(theme: &gpui_kit::component::Theme) -> Div {
+    v_flex()
+        .w(px(330.))
+        .p_4()
+        .gap_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.secondary.opacity(0.4))
+}
+
+fn os_icon(os: Option<&str>, theme: &gpui_kit::component::Theme) -> impl IntoElement {
+    let icon = if os == Some("macos") {
+        IconName::Laptop
+    } else {
+        IconName::Monitor
+    };
+    div()
+        .size(px(40.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .bg(theme.primary.opacity(0.1))
+        .child(Icon::new(icon).text_color(theme.primary).large())
+}
+
+fn section(
+    title: &'static str,
+    note: &'static str,
+    items: Vec<AnyElement>,
+    theme: &gpui_kit::component::Theme,
+) -> impl IntoElement {
+    v_flex()
+        .gap_3()
+        .child(
+            h_flex()
+                .gap_2()
+                .items_baseline()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(note),
+                ),
+        )
+        .child(h_flex().flex_wrap().gap_3().items_start().children(items))
+}
+
+fn empty_note(text: &'static str, theme: &gpui_kit::component::Theme) -> AnyElement {
+    div()
+        .w_full()
+        .p_4()
+        .rounded_lg()
+        .border_1()
+        .border_dashed()
+        .border_color(theme.border)
+        .text_sm()
+        .text_color(theme.muted_foreground)
+        .child(text)
+        .into_any_element()
+}

@@ -16,8 +16,9 @@ pub struct Updates {
     downloads: PathBuf,
 }
 
-/// Starts looking for a newer release on a thread of its own.
-pub fn start() -> Option<Updates> {
+/// Starts looking for a newer release on a thread of its own. `tell` gets
+/// a line to show the user about it.
+pub fn start(tell: impl Fn(String) + Send + 'static) -> Option<Updates> {
     if !periscope_update::checks_enabled() {
         return None;
     }
@@ -27,7 +28,7 @@ pub fn start() -> Option<Updates> {
     std::thread::Builder::new()
         .name("updates".into())
         .spawn(move || {
-            if let Some(version) = look(&dir) {
+            if let Some(version) = look(&dir, &tell) {
                 let _ = tx.send(version);
             }
         })
@@ -38,32 +39,41 @@ pub fn start() -> Option<Updates> {
 /// Checks, and downloads a newer release if this copy can install it.
 /// Returns the version of a setup that waits to run. A failed check stays
 /// quiet: no network is normal.
-fn look(downloads: &std::path::Path) -> Option<String> {
+fn look(downloads: &std::path::Path, tell: &dyn Fn(String)) -> Option<String> {
     let release: Release = check_now(&current_version()).ok()??;
     let version = release.version.to_string();
     let target = match install::locate() {
         Ok(target) => target,
         Err(err) => {
-            println!("periscope {version} is out: {} ({err})", release.page_url);
+            tell(format!(
+                "periscope {version} is out: {} ({err})",
+                release.page_url
+            ));
             return None;
         }
     };
     if install::service_installed() {
-        println!("periscope {version} is out; the periscope service installs it.");
+        tell(format!(
+            "periscope {version} is out; the periscope service installs it."
+        ));
         return None;
     }
     install::cleanup(&target, downloads);
     if let Err(err) = download_and_install(&release, &target, downloads) {
-        eprintln!("could not update to periscope {version}: {err:#}");
+        tell(format!("Could not update to periscope {version}: {err:#}"));
         return None;
     }
     match target {
         Install::Setup(_) => {
-            println!("Downloaded periscope {version}. It installs when you close the viewer.");
+            tell(format!(
+                "periscope {version} is downloaded. It installs when you close periscope."
+            ));
             Some(version)
         }
         Install::Bundle(_) => {
-            println!("Installed periscope {version}. It runs the next time you start periscope.");
+            tell(format!(
+                "periscope {version} is installed. It runs the next time you start periscope."
+            ));
             None
         }
     }

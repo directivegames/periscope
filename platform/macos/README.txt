@@ -12,9 +12,9 @@ Getting started
      /Applications/periscope.app/Contents/MacOS/periscope-host
    It prints a pairing code. Give it Screen Recording and Accessibility
    permission in System Settings > Privacy & Security when it asks.
-3. On the machine you sit at, start the viewer in Terminal, so it can ask
-   for the code the first time:
-     /Applications/periscope.app/Contents/MacOS/periscope
+3. On the machine you sit at, open periscope.app. It lists the hosts on
+   the network. Pair asks for the code the first time; after that,
+   Connect.
 
 periscope updates itself from GitHub releases: the viewer installs a new
 version when one is out, and it is used the next time you start it.

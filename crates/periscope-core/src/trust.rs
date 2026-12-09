@@ -59,6 +59,17 @@ impl TrustStore {
         self.save()
     }
 
+    /// Forgets one peer and saves. Returns whether it was there.
+    pub fn remove(&mut self, fingerprint: Fingerprint) -> anyhow::Result<bool> {
+        let before = self.peers.len();
+        self.peers.retain(|p| p.fingerprint != fingerprint);
+        if self.peers.len() == before {
+            return Ok(false);
+        }
+        self.save()?;
+        Ok(true)
+    }
+
     /// Forgets every peer and saves.
     pub fn clear(&mut self) -> anyhow::Result<()> {
         self.peers.clear();
@@ -125,6 +136,21 @@ mod tests {
         store.add(Fingerprint::of(b"a"), "laptop").unwrap();
         store.clear().unwrap();
         assert!(TrustStore::load(&path).unwrap().peers().is_empty());
+    }
+
+    #[test]
+    fn remove_forgets_one_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trusted.txt");
+        let mut store = TrustStore::load(&path).unwrap();
+        let (a, b) = (Fingerprint::of(b"a"), Fingerprint::of(b"b"));
+        store.add(a, "laptop").unwrap();
+        store.add(b, "desk").unwrap();
+        assert!(store.remove(a).unwrap());
+        assert!(!store.remove(a).unwrap());
+        let store = TrustStore::load(&path).unwrap();
+        assert!(store.get(a).is_none());
+        assert!(store.get(b).is_some());
     }
 
     #[test]

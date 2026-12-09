@@ -1,13 +1,20 @@
 //! The viewer: runs on the machine you sit at.
 //!
-//! It finds a host over mDNS (or takes an address), connects over QUIC,
+//! Started without an address it opens a window listing the hosts it has
+//! paired with and the ones on the network (`hosts_window`). With one, or
+//! when the list starts a session, it connects over QUIC,
 //! pairs with it the first time using the code the host shows, decodes the
 //! H.264 stream and draws it in a window with the host's pointer, sends
 //! mouse and keyboard input back, and shares clipboard text.
 
+// A release build has no console window; command-line use attaches to the
+// one it was started from.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod clipboard;
 mod decode;
 mod discover;
+mod hosts_window;
 mod keymap;
 #[cfg(windows)]
 mod mf_decode;
@@ -22,6 +29,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use periscope_core::DEFAULT_PORT;
+use periscope_core::hosts::{Recent, RecentHosts};
 use periscope_core::identity::{self, Identity};
 use periscope_core::trust::TrustStore;
 
@@ -35,7 +43,26 @@ struct Options {
     screen: Option<usize>,
     start: net::StartOptions,
     forget_hosts: bool,
+    /// Started by the host list: never ask on the console, and say what
+    /// happened through the exit code and output the list reads.
+    from_list: bool,
+    /// The host's name, for the window title and the paired list, when
+    /// `host` is only its address.
+    name: Option<String>,
 }
+
+/// The error of a session from the list that needs a pairing code. It exits
+/// with `hosts_window::NEEDS_CODE`, and the list asks for the code.
+#[derive(Debug)]
+struct NeedsCode;
+
+impl std::fmt::Display for NeedsCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the host needs a pairing code")
+    }
+}
+
+impl std::error::Error for NeedsCode {}
 
 fn parse_args() -> anyhow::Result<Options> {
     let mut options = Options {
@@ -50,6 +77,8 @@ fn parse_args() -> anyhow::Result<Options> {
             ctrl_alt_del: false,
         },
         forget_hosts: false,
+        from_list: false,
+        name: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -67,6 +96,11 @@ fn parse_args() -> anyhow::Result<Options> {
                 options.every = Some(Duration::from_secs_f64(secs));
             }
             "--forget-hosts" => options.forget_hosts = true,
+            "--from-list" => options.from_list = true,
+            // Any argument means no window; this one is for when there is
+            // no other.
+            "--find" => {}
+            "--name" => options.name = Some(args.next().context("--name needs a name")?),
             "--software" => options.start.software = true,
             "--no-clipboard" => options.start.clipboard = false,
             "--ctrl-alt-del" => options.start.ctrl_alt_del = true,
@@ -83,8 +117,12 @@ fn parse_args() -> anyhow::Result<Options> {
                     "Usage: periscope [HOST[:PORT]] [--code CODE] [--screen N] [--snapshot FILE.png [--every SECONDS]] [--software] [--no-clipboard] [--ctrl-alt-del] [--forget-hosts]"
                 );
                 println!("       periscope --update | --version");
+                println!("       periscope --find");
                 println!();
-                println!("Without HOST, periscope looks for hosts on the LAN, paired ones first.");
+                println!("Without HOST, periscope opens a window that lists the hosts on the LAN.");
+                println!(
+                    "--find          without a window, connect to a host on the LAN, paired ones first"
+                );
                 println!("--code          the pairing code the host shows; asked for when needed");
                 println!("--snapshot      save the first frame to a file and quit, with no window");
                 println!("--every         with --snapshot, save FILE-1.png, FILE-2.png and so on");
@@ -110,7 +148,11 @@ fn parse_args() -> anyhow::Result<Options> {
 }
 
 fn main() {
+    if std::env::args().len() > 1 {
+        attach_console();
+    }
     let result = match std::env::args().nth(1).as_deref() {
+        None => hosts_window(),
         Some("--version") => {
             println!("periscope {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -120,7 +162,47 @@ fn main() {
     };
     if let Err(err) = result {
         eprintln!("periscope: {err:#}");
-        std::process::exit(1);
+        let code = if err.is::<NeedsCode>() {
+            hosts_window::NEEDS_CODE
+        } else {
+            1
+        };
+        std::process::exit(code);
+    }
+}
+
+/// Opens the host list.
+fn hosts_window() -> anyhow::Result<()> {
+    let dir = identity::data_dir()?;
+    let identity = Identity::load_or_create(&dir, "viewer")?;
+    let me = format!(
+        "This viewer: {}  ·  fingerprint {}",
+        hostname(),
+        identity.fingerprint().short()
+    );
+    hosts_window::run(dir, me);
+    Ok(())
+}
+
+/// Lets a release build, which has no console of its own, print to the
+/// console it was started from.
+fn attach_console() {
+    #[cfg(all(windows, not(debug_assertions)))]
+    {
+        unsafe extern "system" {
+            fn GetStdHandle(which: u32) -> isize;
+            fn AttachConsole(process: u32) -> i32;
+        }
+        const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        // SAFETY: plain Win32 calls with constant arguments.
+        unsafe {
+            // Output that goes to a pipe, as from the host list, stays there.
+            let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+            if handle == 0 || handle == -1 {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
     }
 }
 
@@ -135,11 +217,19 @@ fn run() -> anyhow::Result<()> {
     }
     let identity = Identity::load_or_create(&dir, "viewer")?;
     let runtime = tokio::runtime::Runtime::new()?;
-    // Not for snapshots, which scripts take.
-    let updates = options.snapshot.is_none().then(update::start).flatten();
+    // Not for snapshots, which scripts take, nor for sessions from the
+    // list, which looks for updates itself.
+    let updates = if options.snapshot.is_none() && !options.from_list {
+        update::start(|note| println!("{note}"))
+    } else {
+        None
+    };
 
     let (addr, name) = match &options.host {
-        Some(host) => (resolve(host)?, host.clone()),
+        Some(host) => (
+            resolve(host)?,
+            options.name.clone().unwrap_or_else(|| host.clone()),
+        ),
         None => {
             println!("Looking for hosts on the LAN...");
             let host = discover::find_host(Duration::from_secs(3), &hosts)?;
@@ -155,11 +245,15 @@ fn run() -> anyhow::Result<()> {
         name: &this_machine,
     };
     let code = options.code;
+    let from_list = options.from_list;
     let session = runtime.block_on(net::connect(addr, &name, trust, move || match code {
         Some(code) => Ok(code),
+        None if from_list => Err(NeedsCode.into()),
         None => prompt("Pairing code shown by the host: "),
     }))?;
-    println!("Connected to {name}");
+    // The host list waits for this line.
+    println!("{}{name}", hosts_window::CONNECTED);
+    remember(&dir, addr, &session);
     for (i, screen) in session.screens.iter().enumerate() {
         println!(
             "  screen {}: {}x{}{}",
@@ -318,6 +412,27 @@ fn wait_for_picture(
         path.display()
     );
     Ok(())
+}
+
+/// Notes the connection for the host list, which shows a paired host that
+/// is switched off with its last address and when it was last used.
+fn remember(dir: &Path, addr: SocketAddr, session: &net::Session) {
+    let used = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let recent = Recent {
+        fingerprint: session.host,
+        addr,
+        used,
+        screens: session.screens.len() as u32,
+    };
+    let result =
+        RecentHosts::load(&dir.join("recent-hosts.txt")).and_then(|mut hosts| hosts.record(recent));
+    if let Err(err) = result {
+        // Only the list's note; the session goes on.
+        println!("could not note the connection: {err:#}");
+    }
 }
 
 fn resolve(host: &str) -> anyhow::Result<SocketAddr> {

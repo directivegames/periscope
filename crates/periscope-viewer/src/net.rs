@@ -49,6 +49,8 @@ pub struct Session {
     /// The host's screens, and the one it sends first.
     pub screens: Vec<ScreenInfo>,
     pub current: usize,
+    /// The host's certificate fingerprint.
+    pub host: Fingerprint,
     /// The newest decoded frame. The window takes it; frames it never took
     /// are simply replaced, so a slow window never falls behind.
     pub latest: Arc<Latest>,
@@ -111,6 +113,9 @@ pub struct Trust<'a> {
 }
 
 /// Connects and gets through the handshake. If the host is not paired yet,
+/// How long to wait for a host to answer.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+
 /// `ask_code` is called for the code the host shows, and the two pair.
 pub async fn connect(
     addr: SocketAddr,
@@ -120,15 +125,22 @@ pub async fn connect(
 ) -> anyhow::Result<Session> {
     let mut endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?;
     endpoint.set_default_client_config(client_config(trust.identity)?);
-    let conn = endpoint
-        .connect(addr, "periscope")?
-        .await
-        .with_context(|| format!("could not connect to {addr}"))?;
+    // QUIC on its own waits 30 seconds for an answer; a host on the LAN
+    // answers at once.
+    let connecting = endpoint.connect(addr, "periscope")?;
+    let conn = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+        Ok(conn) => conn.with_context(|| format!("could not connect to {addr}"))?,
+        Err(_) => bail!(
+            "could not connect to {addr}: no answer. Is periscope-host running there, and does its firewall allow UDP port {}?",
+            addr.port()
+        ),
+    };
 
     match handshake(&conn, host_name, trust, ask_code).await {
         Ok((screens, current, send, recv)) => Ok(Session {
             screens,
             current,
+            host: peer_fingerprint(&conn)?,
             latest: Arc::new(Latest::default()),
             conn,
             send,

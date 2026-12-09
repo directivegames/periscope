@@ -9,6 +9,7 @@
 //! On Windows it can also run as a service (`periscope-host service`), which
 //! reaches the lock screen and UAC prompts too.
 
+mod announce;
 mod capture;
 mod clipboard;
 mod cursor;
@@ -33,7 +34,7 @@ use periscope_core::identity::{self, Fingerprint, Identity};
 use periscope_core::pairing::{Pairing, Role};
 use periscope_core::trust::TrustStore;
 use periscope_core::wire::{self, ControlMessage};
-use periscope_core::{ALPN, DEFAULT_PORT, PROTOCOL_VERSION, SERVICE_TYPE};
+use periscope_core::{ALPN, DEFAULT_PORT, PROTOCOL_VERSION};
 
 /// Failed pairings allowed with one code before the host makes a new one.
 /// Each failure is one guess out of a million.
@@ -44,6 +45,8 @@ const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12
 
 struct Options {
     port: u16,
+    /// The name viewers list; the machine's name by default.
+    name: Option<String>,
     view_only: bool,
     clipboard: bool,
     video: capture::Settings,
@@ -81,6 +84,7 @@ impl Host {
 fn parse_args() -> anyhow::Result<Options> {
     let mut options = Options {
         port: DEFAULT_PORT,
+        name: None,
         view_only: false,
         clipboard: true,
         video: capture::Settings {
@@ -99,6 +103,7 @@ fn parse_args() -> anyhow::Result<Options> {
                 options.port = port.parse().with_context(|| format!("bad port {port}"))?;
             }
             "--view-only" => options.view_only = true,
+            "--name" => options.name = Some(args.next().context("--name needs a name")?),
             "--software" => options.video.software = true,
             "--no-clipboard" => options.clipboard = false,
             "--forget-viewers" => options.forget_viewers = true,
@@ -114,10 +119,11 @@ fn parse_args() -> anyhow::Result<Options> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: periscope-host [--port PORT] [--view-only] [--max-width PIXELS] [--software] [--no-clipboard] [--no-update] [--forget-viewers]"
+                    "Usage: periscope-host [--port PORT] [--name NAME] [--view-only] [--max-width PIXELS] [--software] [--no-clipboard] [--no-update] [--forget-viewers]"
                 );
                 println!("       periscope-host --update | --version");
                 println!();
+                println!("--name            the name viewers list (default: this machine's name)");
                 println!("--view-only       ignore mouse and keyboard input from the viewer");
                 println!(
                     "--max-width       shrink the screen to at most this width before encoding"
@@ -259,7 +265,13 @@ async fn run() -> anyhow::Result<()> {
         primary.info.name.clone(),
         capture::Capture::open(options.video, &primary)?,
     );
-    let _mdns = announce(options.port, host.fingerprint)?;
+    let announcer = announce::Announcer::start(
+        &options.name.clone().unwrap_or_else(hostname),
+        options.port,
+        host.fingerprint,
+        screens.len(),
+        options.service_helper,
+    )?;
 
     println!(
         "periscope-host {} listening on UDP port {}",
@@ -313,10 +325,12 @@ async fn run() -> anyhow::Result<()> {
             }
         };
         println!("{peer}: connected");
+        announcer.set_busy(true);
         match serve(conn, &mut host, &options, &mut captures).await {
             Ok(()) => println!("{peer}: disconnected"),
             Err(err) => println!("{peer}: disconnected: {err:#}"),
         }
+        announcer.set_busy(false);
     }
     Ok(())
 }
@@ -418,25 +432,6 @@ impl rustls::server::danger::ClientCertVerifier for AnyClientCert {
 /// Announces the host on the LAN. Dropping the daemon stops the announcement.
 /// The fingerprint goes in the announcement so a viewer can tell hosts it
 /// has paired with from others. It is a hint only; the TLS check decides.
-fn announce(port: u16, fingerprint: Fingerprint) -> anyhow::Result<mdns_sd::ServiceDaemon> {
-    let name = hostname();
-    let mdns = mdns_sd::ServiceDaemon::new().context("could not start mDNS")?;
-    let info = mdns_sd::ServiceInfo::new(
-        SERVICE_TYPE,
-        &name,
-        &format!("{name}.local."),
-        "",
-        port,
-        &[
-            ("version", PROTOCOL_VERSION.to_string().as_str()),
-            ("fp", fingerprint.to_hex().as_str()),
-        ][..],
-    )?
-    .enable_addr_auto();
-    mdns.register(info).context("could not announce on mDNS")?;
-    Ok(mdns)
-}
-
 fn hostname() -> String {
     std::process::Command::new("hostname")
         .output()
