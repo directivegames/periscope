@@ -11,6 +11,7 @@
 //! login window on macOS.
 
 mod announce;
+mod awake;
 mod capture;
 mod code_window;
 mod cursor;
@@ -501,6 +502,8 @@ async fn serve(
     )?);
     let input =
         (!options.view_only).then(|| input::spawn(rect.clone(), host.asked_for_input.clone()));
+    // Until the session ends, which drops it.
+    let _awake = awake::KeepAwake::start("Periscope: a viewer is connected");
     let stop_cursor = Arc::new(AtomicBool::new(false));
     let cursor = cursor::spawn(rect.clone(), out.clone(), stop_cursor.clone());
     let clipboard = options.clipboard.then(|| {

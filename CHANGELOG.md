@@ -4,6 +4,7 @@ Each release has a section here; the release workflow uses it as the release not
 
 ## Unreleased
 
+- While a viewer is connected, the host keeps its computer and display from going to sleep, on Windows and macOS.
 - Long warnings in the list wrap instead of running out of the window and hiding their buttons.
 - On a Mac, Command+Q quits Periscope's list, which also has a Periscope menu now.
 - On a Mac, the host no longer shows up in the Dock as a second Periscope.
