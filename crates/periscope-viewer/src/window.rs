@@ -44,6 +44,7 @@ pub fn run(
         stream.select_screen(index);
     }
     let mut app = App {
+        runtime: runtime.handle().clone(),
         name: name.to_string(),
         first_size: screens
             .get(screen.unwrap_or(current))
@@ -59,8 +60,8 @@ pub fn run(
         pointer: Pointer::default(),
         error: None,
     };
+    // `exiting` closes the connection.
     event_loop.run_app(&mut app)?;
-    runtime.block_on(app.stream.close());
     match app.error {
         Some(err) => Err(err),
         None => Ok(()),
@@ -68,6 +69,8 @@ pub fn run(
 }
 
 struct App {
+    /// For closing the connection when the window goes.
+    runtime: tokio::runtime::Handle,
     name: String,
     /// The size of the screen shown first, to size the window.
     first_size: (u32, u32),
@@ -210,6 +213,15 @@ impl App {
 }
 
 impl ApplicationHandler<Event> for App {
+    /// The last call before the window goes, on every way out. On a Mac,
+    /// Command+Q ends the process right after it, without returning from
+    /// the event loop, so the connection is closed here: otherwise the host
+    /// would think the viewer is still there until the connection times
+    /// out.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.runtime.block_on(self.stream.close());
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
