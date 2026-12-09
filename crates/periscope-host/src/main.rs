@@ -69,6 +69,9 @@ struct Host {
     /// `periscope-host service code`.
     code_file: Option<std::path::PathBuf>,
     failed_pairings: u32,
+    /// The note that says macOS has asked for permission to send input:
+    /// see [`input`].
+    asked_for_input: std::path::PathBuf,
 }
 
 impl Host {
@@ -213,6 +216,7 @@ async fn run() -> anyhow::Result<()> {
         trusted,
         code_file: None,
         failed_pairings: 0,
+        asked_for_input: dir.join("asked-for-accessibility.txt"),
     };
     if options.service_helper {
         host.code_file = Some(service::code_file(&dir));
@@ -489,7 +493,8 @@ async fn serve(
         &conn,
         &ids,
     )?);
-    let input = (!options.view_only).then(|| input::spawn(rect.clone()));
+    let input =
+        (!options.view_only).then(|| input::spawn(rect.clone(), host.asked_for_input.clone()));
     let stop_cursor = Arc::new(AtomicBool::new(false));
     let cursor = cursor::spawn(rect.clone(), out.clone(), stop_cursor.clone());
     let clipboard = options.clipboard.then(|| {

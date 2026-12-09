@@ -4,31 +4,62 @@
 //! takes events from a channel. Mouse positions are fractions of the screen
 //! being sent, which can change during a session, so the thread reads it
 //! from `screen` for every move.
+//!
+//! On macOS input needs Accessibility permission. The system would ask for
+//! it each time input starts, which is every time a viewer connects, so the
+//! host lets it ask once and keeps a note that it did. The note goes when
+//! permission is there, so the host asks again once if an update loses it.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
 #[cfg(not(windows))]
 use enigo::Coordinate;
-use enigo::{Axis, Button, Direction, Enigo, Keyboard, Mouse, Settings};
+use enigo::{Axis, Button, Direction, Enigo, Keyboard, Mouse, NewConError, Settings};
 use periscope_core::keys;
 use periscope_core::wire::{InputEvent, MouseButton};
 
 use crate::screens::Rect;
 
-/// Starts the input thread. Dropping the sender stops it.
-pub fn spawn(screen: Arc<Mutex<Rect>>) -> mpsc::Sender<InputEvent> {
+/// Starts the input thread. Dropping the sender stops it. `asked` is the
+/// note that says the system has asked for permission to send input.
+pub fn spawn(screen: Arc<Mutex<Rect>>, asked: PathBuf) -> mpsc::Sender<InputEvent> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        if let Err(err) = run(rx, &screen) {
+        if let Err(err) = run(rx, &screen, &asked) {
             eprintln!("input stopped: {err:#}");
         }
     });
     tx
 }
 
-fn run(rx: mpsc::Receiver<InputEvent>, screen: &Mutex<Rect>) -> anyhow::Result<()> {
-    let mut enigo = Enigo::new(&Settings::default())
-        .map_err(|err| anyhow::anyhow!("could not start input injection: {err}"))?;
+/// Starts enigo, letting the system ask for permission only if it has not
+/// asked before.
+fn start(asked: &Path) -> anyhow::Result<Enigo> {
+    let ask = !asked.exists();
+    let settings = Settings {
+        open_prompt_to_get_permissions: ask,
+        ..Settings::default()
+    };
+    match Enigo::new(&settings) {
+        Ok(enigo) => {
+            let _ = std::fs::remove_file(asked);
+            Ok(enigo)
+        }
+        Err(NewConError::NoPermission) => {
+            if ask {
+                let _ = std::fs::write(asked, "");
+            }
+            anyhow::bail!(
+                "no permission to send input: allow Periscope in System Settings > Privacy & Security > Accessibility, then connect again"
+            )
+        }
+        Err(err) => anyhow::bail!("could not start input injection: {err}"),
+    }
+}
+
+fn run(rx: mpsc::Receiver<InputEvent>, screen: &Mutex<Rect>, asked: &Path) -> anyhow::Result<()> {
+    let mut enigo = start(asked)?;
     let mut scroll = (0.0f32, 0.0f32);
     let mut checked = std::time::Instant::now();
 

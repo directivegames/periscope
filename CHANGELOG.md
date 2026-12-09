@@ -2,6 +2,10 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## 0.4.1 (2026-12-09)
+
+- On a Mac, the host asks for Accessibility permission once, not each time a viewer connects.
+
 ## 0.4.0 (2026-12-09)
 
 - On macOS the host can run as a service: `sudo periscope-host service install` starts it by itself at the login window and in administrators' sessions. It has not been tried at the login window yet.
