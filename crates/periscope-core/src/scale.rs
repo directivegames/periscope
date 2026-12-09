@@ -19,6 +19,26 @@ pub fn fit_width(width: u32, height: u32, max_width: Option<u32>) -> (u32, u32) 
     ((w & !1).max(2), (h & !1).max(2))
 }
 
+/// The most 16 by 16 macroblocks in a frame that H.264 allows, at level
+/// 5.2: 4096 by 2304 pixels.
+pub const H264_MAX_MACROBLOCKS: u32 = 36_864;
+
+/// The widest frame hardware H.264 encoders take.
+pub const H264_MAX_WIDTH: u32 = 4096;
+
+/// Like [`fit_width`], and also small enough for H.264, which a 5K screen
+/// is not: such a screen is shrunk until it fits.
+pub fn fit_h264(width: u32, height: u32, max_width: Option<u32>) -> (u32, u32) {
+    let mut limit = max_width.unwrap_or(width).min(width).min(H264_MAX_WIDTH);
+    loop {
+        let (w, h) = fit_width(width, height, Some(limit));
+        if w.div_ceil(16) * h.div_ceil(16) <= H264_MAX_MACROBLOCKS || limit <= 16 {
+            return (w, h);
+        }
+        limit -= 16;
+    }
+}
+
 /// The whole-number factor that brings `width` down to `max_width` or less.
 pub fn factor_for(width: u32, max_width: u32) -> u32 {
     width.div_ceil(max_width.max(1)).max(1)
@@ -54,6 +74,19 @@ pub fn downscale_rgba(src: &[u8], width: u32, height: u32, factor: u32) -> (Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_h264_keeps_a_retina_screen_whole_and_shrinks_a_5k_one() {
+        assert_eq!(fit_h264(2992, 1934, None), (2992, 1934));
+        assert_eq!(fit_h264(2992, 1934, Some(1920)), (1920, 1240));
+        assert_eq!(fit_h264(3840, 2160, None), (3840, 2160));
+        let (w, h) = fit_h264(5120, 2880, None);
+        assert!(w <= H264_MAX_WIDTH);
+        assert!(w.div_ceil(16) * h.div_ceil(16) <= H264_MAX_MACROBLOCKS);
+        assert!(w >= 4000, "shrinks no more than it must: {w}x{h}");
+        let (w, h) = fit_h264(6016, 3384, None);
+        assert!(w.div_ceil(16) * h.div_ceil(16) <= H264_MAX_MACROBLOCKS);
+    }
 
     #[test]
     fn fit_width_keeps_the_shape_and_even_sides() {

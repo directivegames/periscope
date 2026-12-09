@@ -4,6 +4,7 @@ Each release has a section here; the release workflow uses it as the release not
 
 ## Unreleased
 
+- A Mac host sends its screen at full resolution, encoded by the Mac's video hardware. It used to send half the resolution, encoded on the CPU.
 - On a Mac, the list says when this computer's host lacks Screen Recording or Accessibility, even when an entry for an older Periscope looks switched on, and opens the right settings.
 - Quitting Periscope, or closing its list, while someone is connected to this computer asks whether to end their session too. The host service serves it, so it went on after Periscope quit, which was confusing.
 - On a Mac, Command+Q in a session window tells the host at once that the viewer left. Before, the host thought it was still connected for about 30 seconds.

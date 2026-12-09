@@ -24,7 +24,7 @@ Both ask for the pairing code in the terminal when needed.
 ## Host
 
 - `--view-only`: show the screen but ignore the viewer's mouse, keyboard and copies.
-- `--max-width PIXELS`: shrink the screen to at most this width before encoding. By default it is sent at full size on Windows with a hardware encoder, and at most 1920 wide in software.
+- `--max-width PIXELS`: shrink the screen to at most this width before encoding. By default it is sent at full size with a hardware encoder, and at most 1920 wide in software. H.264 allows at most 4096 by 2304, so a larger screen, such as a 5K one, is always shrunk to fit.
 - `--software`: capture and encode on the CPU even if the GPU could. Slower; for comparing, or if the GPU path misbehaves.
 - `--no-clipboard`: do not share the clipboard (text, pictures and files) with the viewer.
 - `--no-update`: do not look for new releases.

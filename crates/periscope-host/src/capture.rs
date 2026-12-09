@@ -2,10 +2,12 @@
 //!
 //! Two ways to get encoded frames, behind [`Source`]:
 //!
-//! - On Windows, `gpu`: the frame stays on the GPU from capture to a
-//!   hardware H.264 encoder. Fast enough for a 4K screen at full size.
+//! - `gpu`: the frame stays on the GPU from capture to a hardware H.264
+//!   encoder. Fast enough for a 4K screen at full size. On Windows through
+//!   DXGI and Media Foundation, on macOS through ScreenCaptureKit and
+//!   VideoToolbox.
 //! - Everywhere, `software`: the frame is copied to the CPU and OpenH264
-//!   encodes it. The fallback, and what macOS uses for now.
+//!   encodes it. The fallback.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -69,7 +71,7 @@ impl Capture {
     /// when the system asks for Screen Recording permission.
     pub fn open(settings: Settings, screen: &Screen) -> anyhow::Result<Self> {
         let name = &screen.info.name;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if !settings.software {
             match crate::gpu::GpuSource::open(name, settings.max_width) {
                 Ok(source) => return Ok(Self::with(Box::new(source))),

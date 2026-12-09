@@ -19,6 +19,9 @@ mod desktop;
 mod encode;
 #[cfg(windows)]
 mod gpu;
+#[cfg(target_os = "macos")]
+#[path = "gpu_macos/mod.rs"]
+mod gpu;
 mod input;
 mod permissions;
 mod screens;

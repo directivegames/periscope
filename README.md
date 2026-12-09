@@ -43,7 +43,7 @@ Installed copies update themselves from GitHub releases. The service installs a 
 
 ## Limits
 
-- On Windows the screen is captured and encoded on the GPU, and a 4K screen runs at 60 frames per second. Without a hardware encoder, and on macOS for now, video is encoded in software: about 30 frames per second at 1920x1080.
+- The screen is captured and encoded on the GPU and sent at full size: on Windows a 4K screen runs at 60 frames per second, and on a Mac a Retina screen at about 45. Without a hardware encoder, video is encoded in software: about 30 frames per second at 1920x1080.
 - One host screen at a time.
 - Copying shares text up to 1 MB, pictures up to 64 MB, and up to 512 MB of files at a time. Bigger copies stay on their own computer.
 - On Windows without the service, input does not reach the lock screen, UAC prompts or windows running as administrator.

@@ -15,8 +15,8 @@ viewer: input --------> QUIC control stream ----------> host: inject input
 
 | Part | Windows | macOS | Crates |
 |---|---|---|---|
-| Capture | DXGI Desktop Duplication, through `windows` | ScreenCaptureKit (macOS 12.3+), through `xcap` | On Windows the host duplicates the screen itself, on both paths: the GPU path keeps the frame on the GPU, the software path reads it back to memory. |
-| Encode | Media Foundation hardware encoders (NVENC, Quick Sync, AMF), fed by the D3D11 video processor | VideoToolbox, low-latency mode (not done yet) | `windows` (`IMFTransform`); `openh264` everywhere else |
+| Capture | DXGI Desktop Duplication, through `windows` | ScreenCaptureKit (macOS 12.3+): the GPU path through `objc2-screen-capture-kit`, the software path through `xcap` | On Windows the host duplicates the screen itself, on both paths: the GPU path keeps the frame on the GPU, the software path reads it back to memory. |
+| Encode | Media Foundation hardware encoders (NVENC, Quick Sync, AMF), fed by the D3D11 video processor | VideoToolbox, low-latency mode, fed by ScreenCaptureKit | `windows` (`IMFTransform`); `objc2-video-toolbox`; `openh264` for the software path |
 | Transport | | | `quinn`: datagrams for video, a reliable stream for control |
 | Discovery | | | `mdns-sd`, service `_periscope._udp.local.` |
 | Input | `SendInput` | `CGEvent` | `enigo`; on Windows, mouse moves use `SendInput` directly, because enigo's absolute moves reach only the main screen |
@@ -63,6 +63,7 @@ The mDNS announcement carries the host's fingerprint, so the viewer can list pai
 
 - The host needs Screen Recording and Accessibility permission. macOS ties these to the signature's designated requirement. With ad hoc signing that is the hash of the files, so every rebuild and every update was a new program, and switching the old entry on in System Settings did not help: it had to be removed and the app added again. Releases from 0.4.2 are signed with a self-signed certificate, so the requirement is `identifier "io.github.directivegames.periscope" and certificate root = H"945b…4d75"`, the same for every release. Its key is a repository secret; losing or changing it makes users grant the permissions once more.
 - Only a launchd agent loaded at the login window can capture it; a daemon cannot capture the screen. See "Step 5 results".
+- The GPU path asks ScreenCaptureKit for NV12 at the size to encode, BT.601 limited range, so the window server does the scaling and the colour conversion, and hands VideoToolbox the buffers as they are. Only samples whose status is complete carry a new image; the others are skipped, as Windows sends nothing while the screen is still. The encoder is constrained baseline, which every viewer's decoder takes, with no frame reordering and with low-latency rate control, which is the larger part of its speed: without it a Retina frame (2992x1934) took 33 ms, with it 20 ms, at about 45 frames per second with the screen moving. The time grows with the size (11 ms at 1920 wide), so it is the hardware's work, not waiting. The CPU path took 35 ms for the same frame. VideoToolbox gives each NAL unit's length instead of a start code and keeps SPS and PPS in the format, so the host puts them in front of each keyframe (`periscope_core::h264::annex_b_from_lengths`).
 
 **Windows**
 

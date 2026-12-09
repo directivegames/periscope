@@ -1,6 +1,7 @@
 //! Facts about H.264 frames in Annex B form, with a start code before each
-//! NAL unit. Every encoder periscope uses gives this form, and every decoder
-//! takes it.
+//! NAL unit. Every decoder periscope uses takes this form. VideoToolbox on
+//! macOS gives each NAL unit's length instead, and keeps the parameter sets
+//! apart, so [`annex_b_from_lengths`] turns its frames into this form.
 
 /// An IDR slice: the frame can be decoded without any earlier one.
 pub const NAL_IDR: u8 = 5;
@@ -37,9 +38,66 @@ pub fn has_parameter_sets(data: &[u8]) -> bool {
     types.contains(&NAL_SPS) && types.contains(&NAL_PPS)
 }
 
+const START_CODE: [u8; 4] = [0, 0, 0, 1];
+
+/// Turns NAL units that each start with their length, `length_size` bytes
+/// big-endian, into Annex B. `parameter_sets` go first, as a keyframe needs.
+pub fn annex_b_from_lengths(
+    data: &[u8],
+    length_size: usize,
+    parameter_sets: &[&[u8]],
+) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        (1..=4).contains(&length_size),
+        "a NAL unit length of {length_size} bytes"
+    );
+    let mut out = Vec::with_capacity(data.len() + 64);
+    for set in parameter_sets {
+        out.extend_from_slice(&START_CODE);
+        out.extend_from_slice(set);
+    }
+    let mut rest = data;
+    while !rest.is_empty() {
+        anyhow::ensure!(rest.len() >= length_size, "a NAL unit's length is cut off");
+        let (length, after) = rest.split_at(length_size);
+        let length = length
+            .iter()
+            .fold(0usize, |total, &byte| total << 8 | byte as usize);
+        anyhow::ensure!(after.len() >= length, "a NAL unit is cut off");
+        let (unit, after) = after.split_at(length);
+        out.extend_from_slice(&START_CODE);
+        out.extend_from_slice(unit);
+        rest = after;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn length_prefixed_units_become_annex_b_with_parameter_sets_first() {
+        let data = [0, 0, 0, 3, 0x65, 1, 2, 0, 0, 0, 2, 0x65, 3];
+        let out = annex_b_from_lengths(&data, 4, &[&[0x67, 9], &[0x68, 8]]).unwrap();
+        assert_eq!(
+            out,
+            [
+                0, 0, 0, 1, 0x67, 9, 0, 0, 0, 1, 0x68, 8, 0, 0, 0, 1, 0x65, 1, 2, 0, 0, 0, 1, 0x65,
+                3
+            ]
+        );
+        assert!(is_keyframe(&out) && has_parameter_sets(&out));
+        let two_byte = annex_b_from_lengths(&[0, 2, 0x41, 7], 2, &[]).unwrap();
+        assert_eq!(two_byte, [0, 0, 0, 1, 0x41, 7]);
+    }
+
+    #[test]
+    fn a_cut_off_unit_is_an_error() {
+        assert!(annex_b_from_lengths(&[0, 0, 0, 9, 0x65, 1], 4, &[]).is_err());
+        assert!(annex_b_from_lengths(&[0, 0], 4, &[]).is_err());
+        assert!(annex_b_from_lengths(&[1], 0, &[]).is_err());
+    }
 
     #[test]
     fn nal_types_are_read_after_three_and_four_byte_start_codes() {
