@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Notes for coding agents working on periscope. Humans: start with [README.md](README.md) and [docs/design.md](docs/design.md).
+Notes for coding agents working on periscope. Humans: start with [README.md](README.md) (users) and [docs/development.md](docs/development.md) (developers).
 
 periscope is a LAN-only remote desktop in Rust for Windows and macOS. The main platform for development is Windows.
 
@@ -15,6 +15,8 @@ periscope is a LAN-only remote desktop in Rust for Windows and macOS. The main p
 - `.github/workflows`: `ci.yml` (format, clippy, tests on Windows and macOS) and `release.yml` (build and smoke-test both installers; publish them for a `v*` tag).
 - [CHANGELOG.md](CHANGELOG.md): one section per release, which becomes the release notes.
 - [docs/design.md](docs/design.md): the pipeline, the crates we use, and the platform problems we know about.
+- [docs/development.md](docs/development.md): building, testing, environment variables, screenshots, installers and releases.
+- README.md is for people who use periscope: keep it short. Options go in [docs/command-line.md](docs/command-line.md), developer notes in docs/development.md.
 
 ## Commands
 

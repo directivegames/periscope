@@ -1,0 +1,76 @@
+//! Made-up hosts for screenshots of the host list, such as the one in the
+//! README, so they show no real machine names or addresses.
+//!
+//! `PERISCOPE_DEMO=1` turns it on, but only with `PERISCOPE_HOME` set too:
+//! it writes paired hosts into the data folder, which must not be the
+//! user's own.
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use periscope_core::hosts::{Recent, RecentHosts, Seen};
+use periscope_core::identity::Fingerprint;
+use periscope_core::trust::TrustStore;
+
+/// The name and fingerprint the demo's footer shows.
+pub const NAME: &str = "my-laptop";
+pub const FINGERPRINT: &str = "3f2a-91c4-0b7e-d815";
+
+pub fn active() -> bool {
+    std::env::var_os("PERISCOPE_DEMO").is_some() && std::env::var_os("PERISCOPE_HOME").is_some()
+}
+
+/// Writes the demo's paired and recent hosts into `dir`, and returns the
+/// hosts it pretends to see on the network.
+pub fn prepare(dir: &Path) -> anyhow::Result<Vec<Seen>> {
+    let fp = |n: u8| Fingerprint([n; 32]);
+    let addr = |last: u8| SocketAddr::from(([192, 168, 1, last], periscope_core::DEFAULT_PORT));
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let hours = |h: u64| now.saturating_sub(h * 3600);
+
+    let mut trusted = TrustStore::load(&dir.join("trusted-hosts.txt"))?;
+    trusted.clear()?;
+    trusted.add(fp(1), "studio-pc")?;
+    trusted.add(fp(2), "render-box")?;
+    trusted.add(fp(3), "mac-mini")?;
+
+    let mut recent = RecentHosts::load(&dir.join("recent-hosts.txt"))?;
+    for (n, last, used, screens) in [
+        (1, 20, hours(2), 2),
+        (2, 31, hours(30), 1),
+        (3, 44, hours(24 * 9), 1),
+    ] {
+        recent.record(Recent {
+            fingerprint: fp(n),
+            addr: addr(last),
+            used,
+            screens,
+        })?;
+    }
+
+    let seen = |name: &str, last: u8, n: Option<u8>, os: &str, screens: u32| Seen {
+        name: name.into(),
+        addr: addr(last),
+        fingerprint: n.map(fp),
+        os: Some(os.into()),
+        screens: Some(screens),
+        service: false,
+        busy: false,
+    };
+    Ok(vec![
+        Seen {
+            service: true,
+            ..seen("studio-pc", 20, Some(1), "windows", 2)
+        },
+        Seen {
+            busy: true,
+            ..seen("render-box", 31, Some(2), "windows", 1)
+        },
+        seen("meeting-room", 52, Some(9), "windows", 1),
+        seen("lab-mac", 60, Some(8), "macos", 1),
+    ])
+}

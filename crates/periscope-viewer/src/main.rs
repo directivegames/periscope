@@ -13,6 +13,7 @@
 
 mod clipboard;
 mod decode;
+mod demo;
 mod discover;
 mod hosts_window;
 mod keymap;
@@ -175,7 +176,11 @@ fn main() {
 fn hosts_window() -> anyhow::Result<()> {
     let dir = identity::data_dir()?;
     let identity = Identity::load_or_create(&dir, "viewer")?;
-    hosts_window::run(dir, hostname(), identity.fingerprint().short());
+    if demo::active() {
+        hosts_window::run(dir, demo::NAME.into(), demo::FINGERPRINT.into());
+    } else {
+        hosts_window::run(dir, hostname(), identity.fingerprint().short());
+    }
     Ok(())
 }
 

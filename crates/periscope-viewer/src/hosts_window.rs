@@ -24,6 +24,7 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
+use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
@@ -78,6 +79,70 @@ pub fn run(dir: PathBuf, name: String, fingerprint: String) {
         });
 }
 
+/// Light or dark. System follows the computer's setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemeChoice {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    /// What `theme.txt` in the data folder says; System if it says nothing
+    /// that makes sense.
+    fn parse(text: &str) -> Self {
+        match text.trim() {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    /// The one the header's button changes to.
+    fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+
+    fn mode(self, window: &Window) -> ThemeMode {
+        match self {
+            Self::Light => ThemeMode::Light,
+            Self::Dark => ThemeMode::Dark,
+            Self::System => match window.appearance() {
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
+                _ => ThemeMode::Light,
+            },
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::System => IconName::SunMoon,
+            Self::Light => IconName::Sun,
+            Self::Dark => IconName::Moon,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::System => "Theme: as the system",
+            Self::Light => "Theme: light",
+            Self::Dark => "Theme: dark",
+        }
+    }
+}
+
 /// A host to connect to: its name for the list and the session's title,
 /// and its address.
 #[derive(Clone)]
@@ -125,6 +190,7 @@ struct HostsWindow {
     sessions: HashMap<String, Session>,
     /// The host whose pairing code the dialog asks for.
     pairing: Option<String>,
+    theme: ThemeChoice,
     error: Option<SharedString>,
     update_note: Option<SharedString>,
     /// The user asked to check for updates, and the answer is not in yet.
@@ -169,6 +235,13 @@ impl HostsWindow {
         // A damaged list of paired hosts is shown, not fixed: the window
         // goes on with an empty one that is never saved over it.
         let mut error = None;
+        let demo_hosts = if crate::demo::active() {
+            crate::demo::prepare(&dir)
+                .map_err(|err| error = Some(format!("{err:#}").into()))
+                .ok()
+        } else {
+            None
+        };
         let trusted = TrustStore::load(&dir.join("trusted-hosts.txt")).unwrap_or_else(|err| {
             error = Some(format!("{err:#}").into());
             TrustStore::load(&dir.join("trusted-hosts.unread.txt")).expect("an empty list")
@@ -213,6 +286,8 @@ impl HostsWindow {
             }),
         ];
 
+        let theme =
+            ThemeChoice::parse(&std::fs::read_to_string(dir.join("theme.txt")).unwrap_or_default());
         let mut this = Self {
             dir,
             name,
@@ -224,6 +299,7 @@ impl HostsWindow {
             recent,
             sessions: HashMap::new(),
             pairing: None,
+            theme,
             error,
             update_note: None,
             checking: false,
@@ -242,8 +318,18 @@ impl HostsWindow {
             }
             async {}
         }));
+        // Follows the system between light and dark while it is the choice.
+        subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
+            if this.theme == ThemeChoice::System {
+                this.apply_theme(window, cx);
+            }
+        }));
         this._subscriptions = subscriptions;
-        this.browse(cx);
+        this.apply_theme(window, cx);
+        match demo_hosts {
+            Some(hosts) => this.seen = hosts,
+            None => this.browse(cx),
+        }
         this
     }
 
@@ -279,6 +365,19 @@ impl HostsWindow {
             }
         }));
         cx.notify();
+    }
+
+    fn apply_theme(&self, window: &mut Window, cx: &mut Context<Self>) {
+        Theme::change(self.theme.mode(window), Some(window), cx);
+        cx.notify();
+    }
+
+    /// Changes to the next theme and remembers it.
+    fn next_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme = self.theme.next();
+        // Losing it only means the next start uses the system's.
+        let _ = std::fs::write(self.dir.join("theme.txt"), self.theme.as_str());
+        self.apply_theme(window, cx);
     }
 
     /// Reads the paired and recent hosts again, after a session may have
@@ -641,6 +740,13 @@ impl Render for HostsWindow {
                     .child("Looking for hosts on this network"),
             )
             .child(
+                Button::new("theme")
+                    .icon(self.theme.icon())
+                    .ghost()
+                    .tooltip(self.theme.label())
+                    .on_click(cx.listener(|this, _, window, cx| this.next_theme(window, cx))),
+            )
+            .child(
                 Button::new("look-again")
                     .icon(IconName::RefreshCw)
                     .ghost()
@@ -894,7 +1000,7 @@ impl HostsWindow {
                                     .child(subtitle(entry)),
                             ),
                     )
-                    .child(status.small()),
+                    .child(status.outline().small()),
             )
             .when(!facts.is_empty(), |el| {
                 el.child(
@@ -1067,4 +1173,25 @@ fn empty_note(text: &'static str, theme: &gpui_kit::component::Theme) -> AnyElem
         .text_color(theme.muted_foreground)
         .child(text)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI's glob brings a `test` attribute of its own.
+    use super::ThemeChoice;
+
+    #[test]
+    fn the_theme_choice_is_read_back_and_goes_round() {
+        for choice in [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark] {
+            assert_eq!(ThemeChoice::parse(choice.as_str()), choice);
+        }
+        assert_eq!(ThemeChoice::parse("dark\n"), ThemeChoice::Dark);
+        assert_eq!(ThemeChoice::parse(""), ThemeChoice::System);
+        assert_eq!(ThemeChoice::parse("purple"), ThemeChoice::System);
+        let mut choice = ThemeChoice::System;
+        for _ in 0..3 {
+            choice = choice.next();
+        }
+        assert_eq!(choice, ThemeChoice::System);
+    }
 }

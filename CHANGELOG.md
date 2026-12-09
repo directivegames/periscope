@@ -2,6 +2,11 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## 0.2.3 (2026-12-09)
+
+- A dark theme for the viewer's window. It follows the system by default; the sun and moon button in the header picks light or dark instead.
+- The README is shorter and shows the window. Options moved to docs/command-line.md, and building and releasing to docs/development.md.
+
 ## 0.2.2 (2026-12-09)
 
 - The host shows its pairing code in a window on its screen while a viewer pairs, also when it runs as a service. Nobody needs an administrator prompt to read it any more.
