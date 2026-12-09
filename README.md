@@ -24,6 +24,8 @@ The builds are not code-signed, so SmartScreen and Gatekeeper warn the first tim
 
 The list shows each paired host as online, in use by another viewer, or offline, with its screens, its Periscope version and when you last used it. If the two computers have versions that cannot work together, the host's card says which one to update. **Forget** unpairs a host. The sun and moon button in the header picks a light or dark look, or follows the system. To reach a host that is not listed, such as one on another network, type its address in the search box and press Enter.
 
+If this computer runs the host too, the list says when someone is connected to it: their computer's name, address and Periscope version, and for how long. **Disconnect** ends their session. They can connect again, as they are still paired.
+
 A paired host that asks for a code again is a warning sign: someone may be pretending to be it, unless it was reinstalled.
 
 In a session:

@@ -2,6 +2,10 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## Unreleased
+
+- If this computer runs the host too, the host list says when someone is connected to it: who, from where, with which Periscope version, and for how long. Disconnect ends that session.
+
 ## 0.3.0 (2026-12-09)
 
 - The dark theme uses GitHub Dark's colours, as grit does.

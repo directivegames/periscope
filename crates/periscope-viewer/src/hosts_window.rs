@@ -15,7 +15,7 @@ use std::io::{BufRead, BufReader, Read, Write as _};
 use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
 use std::rc::Rc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -32,6 +32,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use periscope_core::hosts::{self, Entry, RecentHosts, Seen, Status};
 use periscope_core::identity::Fingerprint;
+use periscope_core::local_session::{self, LocalSession};
 use periscope_core::trust::TrustStore;
 
 use crate::discover::{self, Change};
@@ -207,11 +208,17 @@ struct HostsWindow {
     theme: ThemeChoice,
     error: Option<SharedString>,
     news: UnboundedSender<News>,
+    /// A viewer connected to this computer's host.
+    /// With the folder its file is in, where Disconnect writes.
+    local: Option<(PathBuf, LocalSession)>,
+    /// The session Disconnect was clicked for, until the host ends it.
+    ending: Option<u64>,
     /// What the footer says about updates.
     update: UpdateState,
     /// A check or download. Dropping it stops listening for the answer.
     _update_task: Option<Task<()>>,
     _browse: Option<Task<()>>,
+    _local_watch: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -288,9 +295,12 @@ impl HostsWindow {
             theme,
             error,
             news,
+            local: None,
+            ending: None,
             update: UpdateState::Idle,
             _update_task: None,
             _browse: None,
+            _local_watch: None,
             _tasks: tasks,
             _subscriptions: Vec::new(),
         };
@@ -306,10 +316,96 @@ impl HostsWindow {
             this.check_for_updates(false, cx);
         }
         match demo_hosts {
-            Some(hosts) => this.seen = hosts,
-            None => this.browse(cx),
+            Some(hosts) => {
+                this.seen = hosts;
+                this.local = Some((this.dir.clone(), crate::demo::local_session()));
+            }
+            None => {
+                this.browse(cx);
+                this.watch_local(cx);
+            }
         }
         this
+    }
+
+    /// Asks this computer's host to end the session the banner shows.
+    fn disconnect_local(&mut self, cx: &mut Context<Self>) {
+        let Some((dir, session)) = self.local.clone() else {
+            return;
+        };
+        if crate::demo::active() {
+            self.local = None;
+            cx.notify();
+            return;
+        }
+        self.ending = Some(session.since);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let since = session.since;
+            let asked = cx
+                .background_spawn(async move { local_session::request_end(&dir, since) })
+                .await;
+            // The banner goes when the host has ended the session. If it is
+            // still there after a while, say so and let the button be used
+            // again.
+            let result = match asked {
+                Err(err) => Err(format!("Could not disconnect {}: {err:#}", session.viewer)),
+                Ok(()) => {
+                    cx.background_executor().timer(Duration::from_secs(8)).await;
+                    let still = this
+                        .read_with(cx, |this, _| {
+                            this.local.as_ref().is_some_and(|(_, s)| s.since == since)
+                        })
+                        .unwrap_or(false);
+                    if still {
+                        Err(format!(
+                            "{} is still connected. Try again, or stop the host.",
+                            session.viewer
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Err(message) = result {
+                    this.error = Some(message.into());
+                    this.ending = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Reads, every two seconds, who is connected to this computer's host.
+    fn watch_local(&mut self, cx: &mut Context<Self>) {
+        let folders = local_session::folders();
+        self._local_watch = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let read = folders.clone();
+                let session = cx
+                    .background_spawn(async move { local_session::read(&read, now()) })
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    // Notified while connected too, so "For 12 min" keeps up.
+                    if session.is_some() || this.local.is_some() {
+                        let still_ending = session
+                            .as_ref()
+                            .is_some_and(|(_, s)| Some(s.since) == this.ending);
+                        if !still_ending {
+                            this.ending = None;
+                        }
+                        this.local = session;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+            }
+        }));
     }
 
     /// Starts looking for hosts afresh. The old search's thread stops when
@@ -865,6 +961,61 @@ fn start_session(target: &Target, news: UnboundedSender<News>) -> anyhow::Result
     Ok(())
 }
 
+impl HostsWindow {
+    /// Says that a viewer is connected to this computer, and who, with a
+    /// button to end the session.
+    fn local_banner(
+        &self,
+        local: &LocalSession,
+        now: u64,
+        theme: &gpui_kit::component::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ending = self.ending == Some(local.since);
+        h_flex()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .rounded_lg()
+            .bg(theme.info.opacity(0.08))
+            .border_1()
+            .border_color(theme.info.opacity(0.4))
+            .child(
+                Icon::new(IconName::ScreenShare)
+                    .text_color(theme.info)
+                    .large(),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{} is connected to this computer", local.viewer)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(local.details(now)),
+                    ),
+            )
+            .child(
+                Button::new("disconnect-local")
+                    .label(if ending {
+                        "Disconnecting…"
+                    } else {
+                        "Disconnect"
+                    })
+                    .when(ending, |button| button.loading(true))
+                    .disabled(ending)
+                    .tooltip(format!("End {}'s session on this computer", local.viewer))
+                    .on_click(cx.listener(|this, _, _, cx| this.disconnect_local(cx))),
+            )
+    }
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1000,6 +1151,9 @@ impl Render for HostsWindow {
             .py_5()
             .gap_6()
             .child(search)
+            .when_some(self.local.as_ref(), |el, (_, local)| {
+                el.child(self.local_banner(local, now, &theme, cx))
+            })
             .children(others)
             .when_some(self.error.clone(), |el, error| {
                 el.child(

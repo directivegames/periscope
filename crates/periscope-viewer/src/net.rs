@@ -364,6 +364,12 @@ impl Session {
                         Ok(message) => break format!("unexpected message {message:?}"),
                         Err(_) => match conn.closed().await {
                             quinn::ConnectionError::LocallyClosed => return,
+                            // The host's own words, such as why it ended.
+                            quinn::ConnectionError::ApplicationClosed(close)
+                                if !close.reason.is_empty() =>
+                            {
+                                break String::from_utf8_lossy(&close.reason).into_owned();
+                            }
                             err => break err.to_string(),
                         },
                     }

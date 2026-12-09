@@ -11,6 +11,7 @@ pub mod h264;
 pub mod hosts;
 pub mod identity;
 pub mod keys;
+pub mod local_session;
 pub mod pairing;
 pub mod scale;
 pub mod trust;
