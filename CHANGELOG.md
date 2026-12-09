@@ -2,6 +2,10 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## Unreleased
+
+- The macOS host's messages about Screen Recording and Accessibility name Periscope, the entry macOS checks, not periscope-host.
+
 ## 0.4.1 (2026-12-09)
 
 - On a Mac, the host asks for Accessibility permission once, not each time a viewer connects.

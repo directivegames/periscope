@@ -87,7 +87,7 @@ impl Status {
                 "The host service still runs Periscope {running}. It starts {ours} by itself when no viewer is connected, or restart it now."
             )),
             Status::NotRunning => Some(
-                "The host service is installed but is not running. It may be waiting for Screen Recording permission: allow periscope-host in System Settings > Privacy & Security. After an update, remove it there and add it again."
+                "The host service is installed but is not running. It may be waiting for Screen Recording permission: allow Periscope in System Settings > Privacy & Security. After an update, remove it there and add it again."
                     .to_string(),
             ),
         }

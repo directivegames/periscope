@@ -156,7 +156,7 @@ fn install(host_args: &[String]) -> anyhow::Result<()> {
         exe.display()
     );
     println!(
-        "Allow periscope-host in Screen Recording and Accessibility, in System Settings > Privacy & Security."
+        "Allow Periscope in Screen Recording and Accessibility, in System Settings > Privacy & Security."
     );
     Ok(())
 }
@@ -275,7 +275,7 @@ fn wait_for_permission(dir: &Path) {
     if !note.exists() {
         let _ = fs::write(&note, "");
         println!(
-            "Waiting for Screen Recording permission: allow periscope-host in System Settings > Privacy & Security > Screen Recording."
+            "Waiting for Screen Recording permission: allow Periscope in System Settings > Privacy & Security > Screen Recording."
         );
         // SAFETY: takes no arguments and may be called from any thread.
         unsafe { CGRequestScreenCaptureAccess() };
