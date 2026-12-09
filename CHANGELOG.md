@@ -4,6 +4,7 @@ Each release has a section here; the release workflow uses it as the release not
 
 ## Unreleased
 
+- Quitting Periscope, or closing its list, while someone is connected to this computer asks whether to end their session too. The host service serves it, so it went on after Periscope quit, which was confusing.
 - On a Mac, Command+Q in a session window tells the host at once that the viewer left. Before, the host thought it was still connected for about 30 seconds.
 - While a viewer is connected, the host keeps its computer and display from going to sleep, on Windows and macOS.
 - Long warnings in the list wrap instead of running out of the window and hiding their buttons.

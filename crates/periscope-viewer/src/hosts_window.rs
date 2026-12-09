@@ -70,8 +70,8 @@ actions!(periscope, [Quit]);
 
 /// The app menu, with Quit on Command+Q. Without it, Command+Q does
 /// nothing on a Mac. Windows has no app menu; closing the window quits.
+/// The window handles Quit: see [`HostsWindow::quit`].
 fn add_menu(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
     if cfg!(target_os = "macos") {
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
     }
@@ -382,7 +382,110 @@ impl HostsWindow {
             }
         }
         this.read_service(cx);
+        this.ask_before_quitting(window, cx);
         this
+    }
+
+    /// Quitting the app does not end a session into this computer: the
+    /// host service serves it. So Quit, and closing the window, which
+    /// quits, ask first while someone is connected.
+    fn ask_before_quitting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let handle = window.window_handle();
+        (**cx).on_action(move |_: &Quit, cx: &mut App| {
+            let this = this.clone();
+            // Command+Q arrives while the window is being updated, when it
+            // cannot be updated again, so this waits for that to finish.
+            cx.defer(move |cx| {
+                let asked = handle.update(cx, |_, window, cx| {
+                    this.update(cx, |this, cx| this.quit(window, cx))
+                });
+                if !matches!(asked, Ok(Ok(()))) {
+                    cx.quit();
+                }
+            });
+        });
+        let this = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |this, cx| !this.ask_to_end_session(window, cx))
+                .unwrap_or(true)
+        });
+    }
+
+    /// Quits, or asks first if someone is connected to this computer.
+    fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ask_to_end_session(window, cx) {
+            cx.quit();
+        }
+    }
+
+    /// If someone is connected to this computer, asks whether to end their
+    /// session before quitting, and returns true. Then quitting is up to
+    /// the dialog.
+    fn ask_to_end_session(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((_, session)) = self.local.clone() else {
+            return false;
+        };
+        let this = cx.entity().downgrade();
+        let viewer: SharedString = session.viewer.clone().into();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (end, keep) = (this.clone(), this.clone());
+            alert
+                .title(format!("{viewer} is connected to this computer"))
+                .description(format!(
+                    "Quitting Periscope does not end {viewer}'s session: the host service keeps serving it. End it too?"
+                ))
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("quit-cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("quit-keep")
+                                .label("Quit and keep it")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = keep.update(cx, |_, cx| cx.quit());
+                                }),
+                        )
+                        .child(
+                            Button::new("quit-end")
+                                .label("End session and quit")
+                                .primary()
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = end.update(cx, |this, cx| this.end_session_and_quit(cx));
+                                }),
+                        ),
+                )
+        });
+        true
+    }
+
+    /// Asks the host to end the session, then quits. The host checks for the
+    /// request every second, so it need not wait.
+    fn end_session_and_quit(&mut self, cx: &mut Context<Self>) {
+        let Some((dir, session)) = self.local.clone() else {
+            cx.quit();
+            return;
+        };
+        if crate::demo::active() {
+            cx.quit();
+            return;
+        }
+        match local_session::request_end(&dir, session.since) {
+            Ok(()) => cx.quit(),
+            Err(err) => {
+                self.error =
+                    Some(format!("Could not disconnect {}: {err:#}", session.viewer).into());
+                cx.notify();
+            }
+        }
     }
 
     /// Asks this computer's host to end the session the banner shows.
