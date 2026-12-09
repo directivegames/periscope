@@ -10,7 +10,12 @@
 #
 # Environment:
 #   BUNDLE_ID      bundle identifier (default io.github.directivegames.periscope)
-#   SIGN_IDENTITY  codesign identity (default "-": ad hoc, this Mac only)
+#   SIGN_IDENTITY  codesign identity (default "-": ad hoc, this Mac only).
+#                  Releases use the project's self-signed certificate, so
+#                  macOS keeps Screen Recording and Accessibility across
+#                  updates. A "Developer ID Application: ..." identity also
+#                  gets the hardened runtime and a timestamp, for
+#                  notarization.
 #
 # Needs Rust and the Xcode command line tools (codesign, iconutil, lipo,
 # plutil).
@@ -81,12 +86,12 @@ cp "$icons/periscope-512.png" "$iconset/icon_256x256@2x.png"
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/periscope.icns"
 
 echo "== Sign ($SIGN_IDENTITY)"
-# Ad hoc: no timestamp. A real identity (Developer ID, for notarization)
-# also gets the hardened runtime and a secure timestamp.
-if [[ $SIGN_IDENTITY == - ]]; then
-    sign_opts=(--timestamp=none)
-else
+# Ad hoc and self-signed: no timestamp, which only Apple's certificates
+# get. A Developer ID (for notarization) also gets the hardened runtime.
+if [[ $SIGN_IDENTITY == "Developer ID"* ]]; then
     sign_opts=(--timestamp --options runtime)
+else
+    sign_opts=(--timestamp=none)
 fi
 # The host first: it is not the bundle's main program, so signing the
 # bundle does not sign it.

@@ -48,7 +48,7 @@ Installed copies update themselves from GitHub releases. The service installs a 
 - Copying shares text up to 1 MB, pictures up to 64 MB, and up to 512 MB of files at a time. Bigger copies stay on their own computer.
 - On Windows without the service, input does not reach the lock screen, UAC prompts or windows running as administrator.
 - macOS: the host does not send its pointer yet.
-- macOS: the service runs the host only in administrators' sessions, and has not been tried at the login window yet. The builds are not signed, so after each update macOS forgets the Screen Recording permission: remove **Periscope** from the list in System Settings and add `/Applications/periscope.app` again.
+- macOS: the service runs the host only in administrators' sessions, and has not been tried at the login window yet. From 0.4.2, updates keep the Screen Recording and Accessibility permissions. Updating to 0.4.2 itself needs them once more: remove **Periscope** from the list in System Settings and add `/Applications/periscope.app` again.
 
 ## More
 

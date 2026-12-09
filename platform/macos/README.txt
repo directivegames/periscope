@@ -16,9 +16,9 @@ Getting started
    To have the host start by itself, also at the login window, click
    Install host service at the bottom of Periscope's list. It runs in
    administrators' sessions only. Remove host service removes it.
-   After each update, remove Periscope from Screen Recording and
-   Accessibility in System Settings and add it again: the builds are not
-   signed, so macOS forgets the permission.
+   Updates from 0.4.2 on keep the permissions. Coming from 0.4.1 or
+   older, remove Periscope from Screen Recording and Accessibility in
+   System Settings and add it again, once.
 3. On the machine you sit at, open periscope.app. It lists the hosts on
    the network. Pair asks for the code the first time; after that,
    Connect.

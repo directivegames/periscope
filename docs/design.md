@@ -61,7 +61,7 @@ The mDNS announcement carries the host's fingerprint, so the viewer can list pai
 
 **macOS**
 
-- The host needs Screen Recording and Accessibility permission. macOS ties these to the code signature, so an unsigned build is asked again after each rebuild, and after each update: releases are signed ad hoc. Switching the old entry on in System Settings does not help; it has to be removed and the program added again. Sign early.
+- The host needs Screen Recording and Accessibility permission. macOS ties these to the signature's designated requirement. With ad hoc signing that is the hash of the files, so every rebuild and every update was a new program, and switching the old entry on in System Settings did not help: it had to be removed and the app added again. Releases from 0.4.2 are signed with a self-signed certificate, so the requirement is `identifier "io.github.directivegames.periscope" and certificate root = H"945b…4d75"`, the same for every release. Its key is a repository secret; losing or changing it makes users grant the permissions once more.
 - Only a launchd agent loaded at the login window can capture it; a daemon cannot capture the screen. See "Step 5 results".
 
 **Windows**
@@ -227,7 +227,7 @@ Not checked yet: the login window (logging out would have stopped the test), swi
 A `v*` tag builds both installers on GitHub Actions (`.github/workflows/release.yml`) with `cargo xtask dist`, checks them as a user installs them, and publishes them with a `SHA256SUMS.txt` and the tag's section of `CHANGELOG.md`.
 
 - **Windows:** an Inno Setup installer for all users, into Program Files, so it needs administrator rights. That is on purpose: the service runs `periscope-host.exe` as SYSTEM, so only administrators may be able to change it. A task installs the service on a first install. A later setup stops the service while it replaces the files and starts it again; the uninstaller removes it.
-- **macOS:** a disk image with `periscope.app`. The viewer is the app's program and the host sits next to it in `Contents/MacOS`, so both update together. Signed ad hoc.
+- **macOS:** a disk image with `periscope.app`. The viewer is the app's program and the host sits next to it in `Contents/MacOS`, so both update together. Signed with the project's self-signed certificate (see the platform problems above), not a Developer ID.
 
 The programs update themselves (`crates/periscope-update`). They ask GitHub's API for the latest release, ignore drafts and pre-releases, pick the file for this platform, and check it against `SHA256SUMS.txt` before using it. Only copies the installer put in place update: a folder with `unins000.exe` on Windows, an app bundle on macOS.
 
@@ -235,7 +235,7 @@ The programs update themselves (`crates/periscope-update`). They ask GitHub's AP
 - A **host started by hand** only prints that a release is out, with the page and `periscope-host --update`: it may be in a session, and a setup would need an administrator prompt.
 - The **viewer** checks when its list opens, and downloads when the user clicks Update. On Windows, Restart to update runs the setup with `/SILENT /RELAUNCH=yes` and quits: the setup shows the administrator prompt and a progress bar, stops and starts the service if there is one, and starts the viewer again as the user. On macOS the download replaces the bundle at once (copy next to it, then two renames), and Restart to update opens the new one. A viewer started from the command line only prints that there is a new release.
 
-Not code-signed yet. Signing would stop the SmartScreen and Gatekeeper warnings; `PERISCOPE_SIGN` and `SIGN_IDENTITY` are where `cargo xtask dist` would take a certificate.
+Not signed with a certificate the systems trust yet. That would stop the SmartScreen and Gatekeeper warnings; `PERISCOPE_SIGN` and `SIGN_IDENTITY` are where `cargo xtask dist` takes one. A `Developer ID Application` identity also gets the hardened runtime, a timestamp and a signed disk image, for notarization.
 
 ## References
 

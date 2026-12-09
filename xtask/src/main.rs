@@ -296,9 +296,10 @@ fn macos_dmg(version: &str, stage: &Path, dist: &Path) -> Result<PathBuf, String
         .arg(&folder)
         .args(["-fs", "HFS+", "-format", "UDZO", "-ov"])
         .arg(&dmg))?;
+    // Only a Developer ID signs the disk image: Gatekeeper checks it for
+    // notarization. The app inside is signed either way (bundle.sh).
     if let Ok(identity) = std::env::var("SIGN_IDENTITY")
-        && !identity.is_empty()
-        && identity != "-"
+        && identity.starts_with("Developer ID")
     {
         run(Command::new("codesign")
             .args(["--sign", &identity, "--timestamp"])

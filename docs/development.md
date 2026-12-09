@@ -38,7 +38,7 @@ cargo test --workspace --locked
 - Both programs take `--software`, so all four pairs of GPU and software paths can be checked. They must work together.
 - Set `PERISCOPE_HOME` to a temp folder, a different one for the host and the viewer, so tests do not change your own pairings.
 - Where the installed service already runs, give the test host `--port 47810 --name test-host`, so the two do not clash on the port or in the viewer's list. The list leaves out a host with this computer's name.
-- On macOS a rebuilt host is a new program to Screen Recording. The service's host then waits for permission: remove **Periscope** from the list in System Settings and add the new build's app. The permission belongs to the app, not to `periscope-host` inside it.
+- On macOS a rebuilt host is a new program to Screen Recording, unless it is signed with the release certificate (`SIGN_IDENTITY`). The service's host then waits for permission: remove **Periscope** from the list in System Settings and add the new build's app. The permission belongs to the app, not to `periscope-host` inside it.
 
 ## Environment variables
 
@@ -64,5 +64,7 @@ $env:PERISCOPE_HOME = "$env:TEMP\periscope-demo"; $env:PERISCOPE_DEMO = "1"; car
 1. Set `version` in `Cargo.toml` and run `cargo update --workspace`.
 2. Add a `## VERSION (date)` section to [CHANGELOG.md](../CHANGELOG.md). It becomes the release notes, and the release fails without it.
 3. Push, then push a tag such as `v0.2.0`.
+
+The macOS app is signed with a self-signed certificate, `Periscope Self-Signed`, so that macOS keeps Screen Recording and Accessibility across updates. Its `.p12` is in two repository secrets: `MACOS_SIGNING_P12` (base64) and `MACOS_SIGNING_PASSWORD`. A tag fails without them, and the workflow checks that the app carries this certificate. Keep a copy of the `.p12` and its password somewhere safe: a new certificate makes every Mac grant the permissions again, and needs its SHA-1 changed in `release.yml`.
 
 The release workflow (`.github/workflows/release.yml`) builds both installers, smoke-tests them on GitHub's machines (install with the service, a snapshot through it, an update, uninstall), and publishes them with a `SHA256SUMS.txt`. Installed copies then update to it. CI (`.github/workflows/ci.yml`) runs format, clippy and tests on Windows and macOS for every push.

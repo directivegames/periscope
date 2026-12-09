@@ -10,7 +10,11 @@
 # The tag must match `version` in Cargo.toml ([workspace.package]), and
 # CHANGELOG.md must have a section for it: it becomes the release notes. A
 # tag with a hyphen (v0.2.0-beta.1) makes a pre-release, which the
-# programs do not update to. Builds are not code-signed (macOS: ad hoc).
+# programs do not update to. Windows builds are not code-signed. The macOS
+# app is signed with the project's self-signed certificate, from the
+# MACOS_SIGNING_P12 (base64) and MACOS_SIGNING_PASSWORD secrets: macOS
+# ties Screen Recording and Accessibility to it, so they survive updates. A
+# tag fails without them; other builds are signed ad hoc.
 #
 # Before uploading, each job smoke-tests the build as a user installs it:
 # `--version` of both programs, and an update to the latest release
@@ -174,6 +178,35 @@ jobs:
       - name: Check the tag matches the version
         if: startsWith(github.ref, 'refs/tags/v')
         run: bash .github/scripts/check-version.sh "${GITHUB_REF_NAME#v}"
+      - name: Signing certificate
+        env:
+          P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+        run: |
+          if [ -z "$P12" ]; then
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "::error::a release needs the MACOS_SIGNING_P12 and MACOS_SIGNING_PASSWORD secrets"
+              exit 1
+            fi
+            echo "::warning::no signing certificate: the app is signed ad hoc"
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(uuidgen)"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/signing.p12"
+          # Self-signed, so not trusted, which codesign does not need: pick
+          # it by its SHA-1 among all identities.
+          security find-identity -p codesigning "$keychain"
+          identity=$(security find-identity -p codesigning "$keychain" | awk '/Periscope Self-Signed/ {print $2; exit}')
+          test -n "$identity"
+          echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
       - name: Build the disk image
         run: cargo xtask dist --universal
       - name: Check the bundle
@@ -182,6 +215,14 @@ jobs:
           lipo -archs "$app/Contents/MacOS/periscope"
           lipo -archs "$app/Contents/MacOS/periscope-host"
           codesign --verify --strict --deep --verbose=2 "$app"
+          codesign -d -r- "$app"
+          codesign -d -r- "$app/Contents/MacOS/periscope-host"
+          # A release must carry the certificate, or every update would
+          # lose the user's permissions again.
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            codesign -d -r- "$app" 2>&1 | grep -q 'certificate root = H"945b2afcf7265a92599d44cc9e0c350271254d75"'
+            codesign -d -r- "$app/Contents/MacOS/periscope-host" 2>&1 | grep -q 'certificate root = H"945b2afcf7265a92599d44cc9e0c350271254d75"'
+          fi
           plutil -p "$app/Contents/Info.plist"
           "$app/Contents/MacOS/periscope" --version
           "$app/Contents/MacOS/periscope-host" --version
