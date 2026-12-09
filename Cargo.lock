@@ -5894,7 +5894,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "periscope-clipboard"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5909,7 +5909,7 @@ dependencies = [
 
 [[package]]
 name = "periscope-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "rcgen",
@@ -5920,7 +5920,7 @@ dependencies = [
 
 [[package]]
 name = "periscope-host"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "enigo",
@@ -5941,7 +5941,7 @@ dependencies = [
 
 [[package]]
 name = "periscope-update"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "dunce",
@@ -5954,7 +5954,7 @@ dependencies = [
 
 [[package]]
 name = "periscope-viewer"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "futures",
@@ -10098,7 +10098,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.4.1"
+version = "0.4.2"
 
 [[package]]
 name = "xxhash-rust"

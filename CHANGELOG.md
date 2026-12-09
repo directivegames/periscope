@@ -2,7 +2,7 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
-## Unreleased
+## 0.4.2 (2026-12-09)
 
 - The macOS app is signed with a certificate of its own, so updates keep the Screen Recording and Accessibility permissions. Updating to this version needs them once more.
 - The macOS host's messages about Screen Recording and Accessibility name Periscope, the entry macOS checks, not periscope-host.
