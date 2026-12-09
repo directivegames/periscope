@@ -26,7 +26,10 @@ Environment (dist):
   PERISCOPE_SIGN   Windows: command that signs one file, run on each exe and
                    on the installer with the file appended, e.g.
                    signtool sign /fd SHA256 /sha1 <thumbprint> /tr <url> /td SHA256
-  SIGN_IDENTITY    macOS: codesign identity (default ad hoc), see bundle.sh";
+  SIGN_IDENTITY    macOS: codesign identity (default ad hoc), see bundle.sh
+  APPLE_ID, APPLE_TEAM_ID, APPLE_APP_SPECIFIC_PASSWORD
+                   macOS: with a Developer ID identity, Apple notarizes the
+                   app and the disk image, and the ticket is stapled to both";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -195,6 +198,18 @@ fn build_windows(root: &Path, version: &str) -> Result<Build, String> {
 /// Apple silicon only: periscope does not support Intel Macs.
 fn build_macos(root: &Path, version: &str) -> Result<Build, String> {
     run(&mut Command::new(root.join("platform/macos/bundle.sh")))?;
+    let app = root.join("target/macos/periscope.app");
+    if notary().is_some() {
+        // Apple takes a zip of an app, not the app itself.
+        let zip = root.join("target/macos/periscope-notarize.zip");
+        run(Command::new("ditto")
+            .args(["-c", "-k", "--keepParent"])
+            .arg(&app)
+            .arg(&zip))?;
+        notarize(&zip)?;
+        std::fs::remove_file(&zip).map_err(|e| format!("{}: {e}", zip.display()))?;
+        staple(&app)?;
+    }
     Ok(Build {
         name: format!("periscope-{version}-macos-arm64"),
         files: vec![(
@@ -291,8 +306,87 @@ fn macos_dmg(version: &str, stage: &Path, dist: &Path) -> Result<PathBuf, String
             .arg(&dmg))?;
     }
     run(Command::new("hdiutil").arg("verify").arg(&dmg))?;
+    if notary().is_some() {
+        notarize(&dmg)?;
+        staple(&dmg)?;
+    }
     std::fs::remove_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     Ok(dmg)
+}
+
+/// Apple's notary service account, from the environment, when the app is
+/// signed with a Developer ID: Apple notarizes nothing else.
+fn notary() -> Option<[String; 3]> {
+    let developer_id = std::env::var("SIGN_IDENTITY").is_ok_and(|i| i.starts_with("Developer ID"));
+    let var = |name| {
+        std::env::var(name)
+            .ok()
+            .filter(|value: &String| !value.is_empty())
+    };
+    match (
+        developer_id,
+        var("APPLE_ID"),
+        var("APPLE_TEAM_ID"),
+        var("APPLE_APP_SPECIFIC_PASSWORD"),
+    ) {
+        (true, Some(id), Some(team), Some(password)) => Some([id, team, password]),
+        _ => None,
+    }
+}
+
+/// Sends `file` to Apple's notary service and waits for its verdict,
+/// usually a few minutes. On a refusal, prints Apple's log of why.
+fn notarize(file: &Path) -> Result<(), String> {
+    let [id, team, password] = notary().ok_or("no notary account")?;
+    let account = |cmd: &mut Command| {
+        cmd.args([
+            "--apple-id",
+            &id,
+            "--team-id",
+            &team,
+            "--password",
+            &password,
+        ]);
+    };
+    println!("> notarytool submit {} --wait", file.display());
+    let mut submit = Command::new("xcrun");
+    submit.args(["notarytool", "submit"]).arg(file);
+    account(&mut submit);
+    let output = submit
+        .args(["--wait", "--output-format", "plist"])
+        .output()
+        .map_err(|e| format!("cannot run notarytool: {e}"))?;
+    let report = String::from_utf8_lossy(&output.stdout);
+    let field = |key: &str| {
+        let after = report.split(&format!("<key>{key}</key>")).nth(1)?;
+        let value = after.split("<string>").nth(1)?.split("</string>").next()?;
+        Some(value.to_string())
+    };
+    let status = field("status").unwrap_or_default();
+    println!("{}: {status}", file.display());
+    if output.status.success() && status == "Accepted" {
+        return Ok(());
+    }
+    eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+    if let Some(submission) = field("id") {
+        let mut log = Command::new("xcrun");
+        log.args(["notarytool", "log", &submission]);
+        account(&mut log);
+        let _ = log.status();
+    }
+    Err(format!(
+        "Apple did not notarize {}: {status}",
+        file.display()
+    ))
+}
+
+/// Attaches the notarization ticket, so Gatekeeper accepts the file
+/// without asking Apple.
+fn staple(file: &Path) -> Result<(), String> {
+    run(Command::new("xcrun").args(["stapler", "staple"]).arg(file))?;
+    run(Command::new("xcrun")
+        .args(["stapler", "validate"])
+        .arg(file))
 }
 
 #[cfg(not(unix))]

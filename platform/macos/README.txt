@@ -27,8 +27,5 @@ Periscope updates itself from GitHub releases: in the viewer, Update
 downloads a new version, and Restart to update opens it.
 "periscope --update" or "periscope-host --update" does it at once.
 
-The builds are not signed with a Developer ID or notarized, so macOS
-blocks them the first time. Try to open periscope.app once, then choose
-"Open Anyway" in System Settings > Privacy & Security, if you trust where
-the download came from. Or, in Terminal:
-  xattr -dr com.apple.quarantine /Applications/periscope.app
+periscope.app is signed by Directive Games Limited and notarized by
+Apple, so it opens without a warning.
