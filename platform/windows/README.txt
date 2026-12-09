@@ -11,8 +11,8 @@ Getting started
    as a service" on a machine you want to control: then it starts with
    Windows, and also shows the lock screen and UAC prompts.
 2. On the machine to control without the service, start "periscope host"
-   from the Start menu. It prints a pairing code. With the service,
-   "periscope-host service code" in an administrator prompt prints it.
+   from the Start menu. With or without the service, the host shows a
+   pairing code on its screen when a viewer asks to pair.
 3. On the machine you sit at, start "periscope" from the Start menu. It
    lists the hosts on the network. Pair asks for the code the first time;
    after that, Connect.

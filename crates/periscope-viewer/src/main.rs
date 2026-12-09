@@ -51,18 +51,18 @@ struct Options {
     name: Option<String>,
 }
 
-/// The error of a session from the list that needs a pairing code. It exits
-/// with `hosts_window::NEEDS_CODE`, and the list asks for the code.
+/// The error of a session from the list whose pairing the user cancelled.
+/// It exits with `hosts_window::CANCELLED`, which the list does not report.
 #[derive(Debug)]
-struct NeedsCode;
+struct Cancelled;
 
-impl std::fmt::Display for NeedsCode {
+impl std::fmt::Display for Cancelled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the host needs a pairing code")
+        f.write_str("pairing was cancelled")
     }
 }
 
-impl std::error::Error for NeedsCode {}
+impl std::error::Error for Cancelled {}
 
 fn parse_args() -> anyhow::Result<Options> {
     let mut options = Options {
@@ -162,8 +162,8 @@ fn main() {
     };
     if let Err(err) = result {
         eprintln!("periscope: {err:#}");
-        let code = if err.is::<NeedsCode>() {
-            hosts_window::NEEDS_CODE
+        let code = if err.is::<Cancelled>() {
+            hosts_window::CANCELLED
         } else {
             1
         };
@@ -175,12 +175,7 @@ fn main() {
 fn hosts_window() -> anyhow::Result<()> {
     let dir = identity::data_dir()?;
     let identity = Identity::load_or_create(&dir, "viewer")?;
-    let me = format!(
-        "This viewer: {}  ·  fingerprint {}",
-        hostname(),
-        identity.fingerprint().short()
-    );
-    hosts_window::run(dir, me);
+    hosts_window::run(dir, hostname(), identity.fingerprint().short());
     Ok(())
 }
 
@@ -248,7 +243,7 @@ fn run() -> anyhow::Result<()> {
     let from_list = options.from_list;
     let session = runtime.block_on(net::connect(addr, &name, trust, move || match code {
         Some(code) => Ok(code),
-        None if from_list => Err(NeedsCode.into()),
+        None if from_list => ask_list_for_code(),
         None => prompt("Pairing code shown by the host: "),
     }))?;
     // The host list waits for this line.
@@ -457,6 +452,20 @@ fn hostname() -> String {
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "periscope viewer".to_string())
+}
+
+/// Asks the host list for the pairing code, over this session's output and
+/// input. The connection stays open meanwhile, and the host shows the code.
+fn ask_list_for_code() -> anyhow::Result<String> {
+    println!("{}", hosts_window::ASK_CODE);
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let code = line.trim();
+    if code.is_empty() {
+        return Err(Cancelled.into());
+    }
+    Ok(code.to_string())
 }
 
 fn prompt(question: &str) -> anyhow::Result<String> {

@@ -12,6 +12,7 @@
 mod announce;
 mod capture;
 mod clipboard;
+mod code_window;
 mod cursor;
 mod desktop;
 mod encode;
@@ -647,7 +648,12 @@ async fn handshake(
     if pair || host.trusted.get(viewer).is_none() {
         send.write_all(&ControlMessage::NeedPairing.encode())
             .await?;
-        if let Err(err) = pair_with(host, viewer, &mut send, &mut recv).await {
+        println!("{name} asks to pair. Pairing code: {}", host.code);
+        // Open while the person at the viewer types the code.
+        let window = code_window::CodeWindow::open(&name, &host.code);
+        let paired = pair_with(host, viewer, &mut send, &mut recv).await;
+        drop(window);
+        if let Err(err) = paired {
             host.failed_pairings += 1;
             // Slow down guessing, and change the code after a few misses.
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;

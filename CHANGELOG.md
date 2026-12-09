@@ -2,6 +2,12 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## 0.2.2 (2026-12-09)
+
+- The host shows its pairing code in a window on its screen while a viewer pairs, also when it runs as a service. Nobody needs an administrator prompt to read it any more.
+- Pair in the viewer's list connects first and then asks for the code, so the host knows to show it. Cancel stops pairing.
+- The viewer's list leaves out this computer.
+
 ## 0.2.1 (2026-12-09)
 
 - Check for updates in the viewer's window asks GitHub for a new release at once.

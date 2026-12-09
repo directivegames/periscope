@@ -40,7 +40,8 @@ cargo run --release -p periscope-viewer
 The viewer opens a window that lists hosts:
 
 - **Paired**: hosts this viewer has paired with. Each says whether it is online, in use by another viewer, or offline (not seen on the network; it keeps its last address and when you last used it), how many screens it has, and whether it runs as a service. Connect opens the session in a window of its own. Forget unpairs it.
-- **Found on this network**: other hosts that announce themselves over mDNS. Pair asks for the code the host shows, then connects.
+- **Found on this network**: other hosts that announce themselves over mDNS. Pair connects, the host shows a pairing code on its screen, and you type it in the viewer. Cancel stops pairing.
+- This computer is left out, even when it runs a host of its own.
 - The box at the top finds a host by name or address. Type an address, such as `192.168.1.20` or `192.168.1.20:47801`, and press Enter or Connect to address to reach a host that is not listed, for example on another network.
 - The footer shows this viewer's name and fingerprint, and a new release when there is one. Check for updates asks GitHub again.
 
@@ -69,7 +70,7 @@ periscope-host service install
 
 ### Pairing
 
-The first time a viewer connects to a host, it asks for the code the host prints. After that the two remember each other and no code is needed. Pairing also proves that the viewer is talking to the real host and not to someone in the middle of the network, so a viewer that asks for a code again for a host it has paired with is a warning sign, unless the host was reinstalled or told to forget its viewers.
+The first time a viewer connects to a host, the host shows a six-digit code in a window on its screen, also when it runs as a service, and the viewer asks for it. The window closes when pairing ends. After that the two remember each other and no code is needed. Pairing also proves that the viewer is talking to the real host and not to someone in the middle of the network, so a viewer that asks for a code again for a host it has paired with is a warning sign, unless the host was reinstalled or told to forget its viewers.
 
 - After three wrong codes, the host makes a new code and prints it.
 - `periscope-host --forget-viewers` unpairs every viewer. In the viewer's list, Forget unpairs one host; `periscope --forget-hosts` unpairs every host.

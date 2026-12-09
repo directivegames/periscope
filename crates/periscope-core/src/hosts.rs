@@ -187,7 +187,23 @@ pub struct HostList {
 
 /// Puts the hosts seen, the paired ones and the recent ones together, and
 /// keeps those whose name or address contains `query`, ignoring case.
-pub fn host_list(seen: &[Seen], trusted: &[Peer], recent: &[Recent], query: &str) -> HostList {
+///
+/// A host named `this_machine` is this computer, such as its own service:
+/// connecting to it would only show this screen inside itself, so it is
+/// left out.
+pub fn host_list(
+    seen: &[Seen],
+    trusted: &[Peer],
+    recent: &[Recent],
+    query: &str,
+    this_machine: &str,
+) -> HostList {
+    let others: Vec<Seen> = seen
+        .iter()
+        .filter(|s| !s.name.eq_ignore_ascii_case(this_machine))
+        .cloned()
+        .collect();
+    let seen = others.as_slice();
     let query = query.trim().to_lowercase();
     let matches = |entry: &Entry| {
         query.is_empty()
@@ -417,7 +433,7 @@ mod tests {
                 screens: 1,
             },
         ];
-        let list = host_list(&seen, &trusted, &recent, "");
+        let list = host_list(&seen, &trusted, &recent, "", "this-pc");
         let names: Vec<_> = list.paired.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["render", "studio", "mini"]);
         assert_eq!(list.paired[0].status, Status::InUse);
@@ -434,12 +450,20 @@ mod tests {
     #[test]
     fn the_search_matches_names_and_addresses() {
         let seen = [seen("Studio-PC", 20, Some(fp(1))), seen("Lab", 60, None)];
-        let list = host_list(&seen, &[peer(1, "Studio-PC")], &[], "studio");
+        let list = host_list(&seen, &[peer(1, "Studio-PC")], &[], "studio", "this-pc");
         assert_eq!(list.paired.len(), 1);
         assert!(list.found.is_empty());
-        let list = host_list(&seen, &[peer(1, "Studio-PC")], &[], "1.60");
+        let list = host_list(&seen, &[peer(1, "Studio-PC")], &[], "1.60", "this-pc");
         assert!(list.paired.is_empty());
         assert_eq!(list.found[0].name, "Lab");
+    }
+
+    #[test]
+    fn this_computer_is_left_out() {
+        let seen = [seen("Y9000P", 20, Some(fp(1))), seen("studio", 21, None)];
+        let list = host_list(&seen, &[], &[], "", "y9000p");
+        let found: Vec<_> = list.found.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(found, ["studio"]);
     }
 
     #[test]

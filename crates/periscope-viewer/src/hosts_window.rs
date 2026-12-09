@@ -5,13 +5,15 @@
 //! own (this program with the host's address, see `main`), which opens the
 //! video window: the list stays responsive, and a session that fails cannot
 //! take the list with it. The list hears back from the session through its
-//! exit code and its output.
+//! exit code and its output, and gives it a pairing code through its input:
+//! the session keeps its connection open meanwhile, so the host shows its
+//! code on its own screen until pairing is done.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write as _};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,14 +39,18 @@ use crate::update::{Note, Updates};
 /// Sends the pair dialog's code; false while the code is not six digits.
 type Submit = dyn Fn(&mut Window, &mut App) -> bool;
 
-/// The exit code of a session that needs a pairing code it was not given.
-pub const NEEDS_CODE: i32 = 3;
+/// The exit code of a session whose pairing the user cancelled.
+pub const CANCELLED: i32 = 3;
+
+/// The line a session prints when the host asks for a pairing code. The
+/// list then writes the code, or closes the session's input to cancel.
+pub const ASK_CODE: &str = "Pairing code, please";
 
 /// The line a session prints once it is through the handshake.
 pub const CONNECTED: &str = "Connected to ";
 
 /// Opens the window and runs until it closes.
-pub fn run(dir: PathBuf, me: String) {
+pub fn run(dir: PathBuf, name: String, fingerprint: String) {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
@@ -60,7 +66,7 @@ pub fn run(dir: PathBuf, me: String) {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| HostsWindow::new(dir, me, window, cx))
+                cx.new(|cx| HostsWindow::new(dir, name, fingerprint, window, cx))
             })
             .expect("could not open the periscope window");
             cx.on_window_closed(|cx, _| {
@@ -89,19 +95,26 @@ enum Session {
 
 /// What a session's process says.
 enum News {
+    /// The host wants a pairing code, which goes to `input`.
+    NeedsCode {
+        target: Target,
+        /// The host had paired with this viewer and has forgotten it.
+        forgotten: bool,
+        input: ChildStdin,
+    },
     Connected(String),
     Ended {
         target: Target,
         code: Option<i32>,
         /// The last line of its errors.
         message: String,
-        /// The host said it no longer knows this viewer.
-        forgotten: bool,
     },
 }
 
 struct HostsWindow {
     dir: PathBuf,
+    /// This machine's name, which the list leaves out.
+    name: String,
     /// This machine's name and fingerprint, for the footer.
     me: SharedString,
     search: Entity<InputState>,
@@ -110,6 +123,8 @@ struct HostsWindow {
     trusted: TrustStore,
     recent: RecentHosts,
     sessions: HashMap<String, Session>,
+    /// The host whose pairing code the dialog asks for.
+    pairing: Option<String>,
     error: Option<SharedString>,
     update_note: Option<SharedString>,
     /// The user asked to check for updates, and the answer is not in yet.
@@ -127,7 +142,14 @@ struct HostsWindow {
 }
 
 impl HostsWindow {
-    fn new(dir: PathBuf, me: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        dir: PathBuf,
+        name: String,
+        fingerprint: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let me = format!("This viewer: {name}  ·  fingerprint {fingerprint}");
         let search = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Find a host, or type its address (192.168.1.20)")
@@ -193,6 +215,7 @@ impl HostsWindow {
 
         let mut this = Self {
             dir,
+            name,
             me: me.into(),
             search,
             query: String::new(),
@@ -200,6 +223,7 @@ impl HostsWindow {
             trusted,
             recent,
             sessions: HashMap::new(),
+            pairing: None,
             error,
             update_note: None,
             checking: false,
@@ -276,7 +300,6 @@ impl HostsWindow {
                     name: text.clone(),
                     addr: text,
                 },
-                None,
                 window,
                 cx,
             );
@@ -284,18 +307,12 @@ impl HostsWindow {
     }
 
     /// Starts a session with `target` in a process of its own.
-    fn connect(
-        &mut self,
-        target: Target,
-        code: Option<String>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn connect(&mut self, target: Target, _window: &mut Window, cx: &mut Context<Self>) {
         if self.sessions.contains_key(&target.name) {
             return;
         }
         self.error = None;
-        match start_session(&target, code.as_deref(), self.news.clone()) {
+        match start_session(&target, self.news.clone()) {
             Ok(()) => {
                 self.sessions.insert(target.name, Session::Connecting);
             }
@@ -308,6 +325,19 @@ impl HostsWindow {
 
     fn on_news(&mut self, news: News, window: &mut Window, cx: &mut Context<Self>) {
         match news {
+            News::NeedsCode {
+                target,
+                forgotten,
+                input,
+            } => {
+                let note = forgotten.then(|| {
+                    format!(
+                        "{} has forgotten this viewer, so the two must pair again.",
+                        target.name
+                    )
+                });
+                self.ask_code(target, note, input, window, cx);
+            }
             News::Connected(name) => {
                 self.sessions.insert(name, Session::Connected);
                 // It may have just paired: move it to the paired list.
@@ -317,23 +347,17 @@ impl HostsWindow {
                 target,
                 code,
                 message,
-                forgotten,
             } => {
                 self.sessions.remove(&target.name);
                 self.reload();
+                // The host gave up waiting for the code, or the session
+                // failed: its dialog is no use any more.
+                if self.pairing.as_ref() == Some(&target.name) {
+                    self.pairing = None;
+                    window.close_dialog(cx);
+                }
                 match code {
-                    Some(0) => {}
-                    Some(NEEDS_CODE) => {
-                        let note = if forgotten {
-                            Some(format!(
-                                "{} has forgotten this viewer, so the two must pair again.",
-                                target.name
-                            ))
-                        } else {
-                            None
-                        };
-                        self.ask_code(target, note, window, cx);
-                    }
+                    Some(0) | Some(CANCELLED) => {}
                     _ => {
                         self.error = Some(failure(&target.name, &message).into());
                     }
@@ -343,19 +367,24 @@ impl HostsWindow {
         cx.notify();
     }
 
-    /// Asks for the code `target` shows, then connects with it.
+    /// Asks for the code `target` shows on its screen, and gives it to the
+    /// session waiting on `session`. Closing the dialog any other way
+    /// closes the session's input, which cancels the pairing.
     fn ask_code(
         &mut self,
         target: Target,
         note: Option<String>,
+        session: ChildStdin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pairing = Some(target.name.clone());
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Six-digit code"));
+        let session = Rc::new(RefCell::new(Some(session)));
         let this = cx.entity().downgrade();
         let submit: Rc<Submit> = {
-            let (input, target) = (input.clone(), target.clone());
-            Rc::new(move |window, cx| {
+            let (input, session) = (input.clone(), session.clone());
+            Rc::new(move |_window, cx| {
                 let code: String = input
                     .read(cx)
                     .value()
@@ -365,8 +394,11 @@ impl HostsWindow {
                 if code.len() != 6 {
                     return false;
                 }
-                let target = target.clone();
-                let _ = this.update(cx, |this, cx| this.connect(target, Some(code), window, cx));
+                if let Some(mut stdin) = session.borrow_mut().take() {
+                    // A session that is gone reports its own error.
+                    let _ = writeln!(stdin, "{code}");
+                }
+                let _ = this.update(cx, |this, _| this.pairing = None);
                 true
             })
         };
@@ -388,7 +420,7 @@ impl HostsWindow {
                             el.child(div().text_sm().child(note))
                         })
                         .child(div().text_sm().child(
-                            "Type the six-digit code the host shows. For a host that runs as a service, an administrator gets it with: periscope-host service code",
+                            "The host shows a six-digit code on its screen now. Type it here, or ask the person at that computer to read it out.",
                         ))
                         .child(Input::new(&input).large())
                         .child(div().text_xs().text_color(muted).child(
@@ -401,11 +433,15 @@ impl HostsWindow {
                         .w_full()
                         .justify_end()
                         .gap_2()
-                        .child(
+                        .child({
+                            let session = session.clone();
                             Button::new("pair-cancel")
                                 .label("Cancel")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
+                                .on_click(move |_, window, cx| {
+                                    session.borrow_mut().take();
+                                    window.close_dialog(cx);
+                                })
+                        })
                         .child(
                             Button::new("pair-ok")
                                 .label("Pair and connect")
@@ -489,22 +525,15 @@ impl HostsWindow {
 
 /// Starts this program as a session with `target`, and a thread that
 /// reports what it says on `news`.
-fn start_session(
-    target: &Target,
-    code: Option<&str>,
-    news: UnboundedSender<News>,
-) -> anyhow::Result<()> {
+fn start_session(target: &Target, news: UnboundedSender<News>) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
     command
         .arg(&target.addr)
         .args(["--from-list", "--name", &target.name])
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(code) = code {
-        command.args(["--code", code]);
-    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -513,6 +542,7 @@ fn start_session(
         command.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = command.spawn()?;
+    let mut stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let target = target.clone();
@@ -533,6 +563,15 @@ fn start_session(
                         let _ = news.unbounded_send(News::Connected(target.name.clone()));
                     }
                     forgotten |= line.contains("has forgotten this viewer");
+                    if line.starts_with(ASK_CODE)
+                        && let Some(input) = stdin.take()
+                    {
+                        let _ = news.unbounded_send(News::NeedsCode {
+                            target: target.clone(),
+                            forgotten,
+                            input,
+                        });
+                    }
                 }
             }
             let code = child.wait().ok().and_then(|status| status.code());
@@ -548,7 +587,6 @@ fn start_session(
                 target,
                 code,
                 message,
-                forgotten,
             });
         })?;
     Ok(())
@@ -568,6 +606,7 @@ impl Render for HostsWindow {
             self.trusted.peers(),
             self.recent.hosts(),
             &self.query,
+            &self.name,
         );
         let theme = cx.theme().clone();
         let typed_address = hosts::looks_like_address(&self.query);
@@ -877,7 +916,7 @@ impl HostsWindow {
                             .when_some(why, |b, why| b.tooltip(why))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(target) = target.clone() {
-                                    this.connect(target, None, window, cx);
+                                    this.connect(target, window, cx);
                                 }
                             })),
                     )
@@ -931,7 +970,7 @@ impl HostsWindow {
                         .when(busy, |b| b.tooltip("Another viewer is connected"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(target) = target.clone() {
-                                this.ask_code(target, None, window, cx);
+                                this.connect(target, window, cx);
                             }
                         })),
                 ),

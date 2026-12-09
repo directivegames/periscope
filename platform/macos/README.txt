@@ -10,8 +10,9 @@ Getting started
    Applications folder next to it).
 2. On the Mac to control, start the host in Terminal:
      /Applications/periscope.app/Contents/MacOS/periscope-host
-   It prints a pairing code. Give it Screen Recording and Accessibility
-   permission in System Settings > Privacy & Security when it asks.
+   It shows a pairing code when a viewer asks to pair. Give it Screen
+   Recording and Accessibility permission in System Settings > Privacy &
+   Security when it asks.
 3. On the machine you sit at, open periscope.app. It lists the hosts on
    the network. Pair asks for the code the first time; after that,
    Connect.
