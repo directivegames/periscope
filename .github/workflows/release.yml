@@ -34,7 +34,7 @@ on:
       - xtask/**
       - assets/icon/**
       - crates/periscope-update/**
-      - crates/periscope-host/src/service.rs
+      - crates/periscope-host/src/service/**
       - crates/periscope-host/src/update.rs
       - crates/periscope-viewer/src/update.rs
       - Cargo.toml

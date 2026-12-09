@@ -2,7 +2,7 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
-## Unreleased
+## 0.4.0 (2026-12-09)
 
 - On macOS the host can run as a service: `sudo periscope-host service install` starts it by itself at the login window and in administrators' sessions. It has not been tried at the login window yet.
 - The macOS service asks for Screen Recording permission once, then waits for it.
