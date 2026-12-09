@@ -16,6 +16,7 @@ periscope is a LAN-only remote desktop in Rust for Windows and macOS. The main p
 - `.github/workflows`: `ci.yml` (format, clippy, tests on Windows and macOS) and `release.yml` (build and smoke-test both installers; publish them for a `v*` tag).
 - [CHANGELOG.md](CHANGELOG.md): one section per release, which becomes the release notes.
 - [docs/design.md](docs/design.md): the pipeline, the crates we use, and the platform problems we know about.
+- [docs/review-2026-12.md](docs/review-2026-12.md): open findings from the December 2026 code review.
 - [docs/development.md](docs/development.md): building, testing, environment variables, screenshots, installers and releases.
 - README.md is for people who use periscope: keep it short. Options go in [docs/command-line.md](docs/command-line.md), developer notes in docs/development.md.
 
