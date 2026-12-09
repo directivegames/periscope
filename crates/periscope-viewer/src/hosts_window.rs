@@ -933,6 +933,9 @@ impl HostsWindow {
     /// The host service's state, or `None` when the list does not offer it
     /// or has not read it yet.
     fn service_status(&self) -> Option<ServiceStatus> {
+        if let Some(status) = crate::demo::service_status() {
+            return Some(status);
+        }
         let service = &self.host_service;
         let agent = service.agent.as_ref().filter(|_| service.offered)?;
         let running = self
@@ -1102,6 +1105,7 @@ impl HostsWindow {
         }
         Some(
             h_flex()
+                .items_start()
                 .gap_3()
                 .px_4()
                 .py_3()
@@ -1109,9 +1113,24 @@ impl HostsWindow {
                 .bg(theme.warning.opacity(0.1))
                 .border_1()
                 .border_color(theme.warning.opacity(0.4))
-                .child(Icon::new(IconName::TriangleAlert).text_color(theme.warning))
-                .child(div().flex_1().text_sm().child(warning))
-                .children(buttons)
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .flex_none()
+                        .text_color(theme.warning),
+                )
+                // `min_w_0` lets a long warning wrap instead of pushing the
+                // buttons out of the window; the buttons go under it, so a
+                // narrow window still has room for both.
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
+                        .child(div().text_sm().child(warning))
+                        .when(!buttons.is_empty(), |el| {
+                            el.child(h_flex().flex_wrap().gap_2().children(buttons))
+                        }),
+                )
                 .into_any_element(),
         )
     }
@@ -1290,12 +1309,16 @@ impl HostsWindow {
             .border_color(theme.info.opacity(0.4))
             .child(
                 Icon::new(IconName::ScreenShare)
+                    .flex_none()
                     .text_color(theme.info)
                     .large(),
             )
             .child(
+                // `min_w_0` lets long text wrap rather than push Disconnect
+                // out of a narrow window.
                 v_flex()
                     .flex_1()
+                    .min_w_0()
                     .gap_0p5()
                     .child(
                         div()
@@ -1317,6 +1340,7 @@ impl HostsWindow {
                         "Disconnect"
                     })
                     .when(ending, |button| button.loading(true))
+                    .flex_none()
                     .disabled(ending)
                     .tooltip(format!("End {}'s session on this computer", local.viewer))
                     .on_click(cx.listener(|this, _, _, cx| this.disconnect_local(cx))),
@@ -1479,12 +1503,13 @@ impl Render for HostsWindow {
                         .bg(theme.danger.opacity(0.1))
                         .border_1()
                         .border_color(theme.danger.opacity(0.4))
-                        .child(div().flex_1().text_sm().child(error))
+                        .child(div().flex_1().min_w_0().text_sm().child(error))
                         .child(
                             Button::new("dismiss-error")
                                 .label("Dismiss")
                                 .ghost()
                                 .small()
+                                .flex_none()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.error = None;
                                     cx.notify();

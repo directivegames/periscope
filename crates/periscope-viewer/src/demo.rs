@@ -3,7 +3,8 @@
 //!
 //! `PERISCOPE_DEMO=1` turns it on, but only with `PERISCOPE_HOME` set too:
 //! it writes paired hosts into the data folder, which must not be the
-//! user's own.
+//! user's own. `PERISCOPE_DEMO=service` also shows the warning about a host
+//! service that is not running, the longest one, to check its layout.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -20,6 +21,12 @@ pub const FINGERPRINT: &str = "3f2a-91c4-0b7e-d815";
 
 pub fn active() -> bool {
     std::env::var_os("PERISCOPE_DEMO").is_some() && std::env::var_os("PERISCOPE_HOME").is_some()
+}
+
+/// The host service's state the demo shows, if it shows one.
+pub fn service_status() -> Option<periscope_core::service::Status> {
+    (active() && std::env::var_os("PERISCOPE_DEMO").is_some_and(|v| v == "service"))
+        .then_some(periscope_core::service::Status::NotRunning)
 }
 
 /// Writes the demo's paired and recent hosts into `dir`, and returns the
