@@ -33,6 +33,7 @@ use gpui_kit::*;
 use periscope_core::hosts::{self, Entry, RecentHosts, Seen, Status};
 use periscope_core::identity::Fingerprint;
 use periscope_core::local_session::{self, LocalSession};
+use periscope_core::permissions::{self as host_permissions, Missing, Permissions};
 use periscope_core::service::{self as service_status, Status as ServiceStatus};
 use periscope_core::trust::TrustStore;
 
@@ -258,6 +259,8 @@ struct HostsWindow {
     /// A viewer connected to this computer's host.
     /// With the folder its file is in, where Disconnect writes.
     local: Option<(PathBuf, LocalSession)>,
+    /// What this computer's host may do, while it runs.
+    permissions: Option<Permissions>,
     /// The session Disconnect was clicked for, until the host ends it.
     ending: Option<u64>,
     /// What the footer says about updates.
@@ -344,6 +347,7 @@ impl HostsWindow {
             error,
             news,
             local: None,
+            permissions: None,
             ending: None,
             update: UpdateState::Idle,
             _update_task: None,
@@ -544,10 +548,20 @@ impl HostsWindow {
         self._local_watch = Some(cx.spawn(async move |this, cx| {
             loop {
                 let read = folders.clone();
-                let session = cx
-                    .background_spawn(async move { local_session::read(&read, now()) })
+                let (session, permissions) = cx
+                    .background_spawn(async move {
+                        let now = now();
+                        (
+                            local_session::read(&read, now),
+                            host_permissions::read(&read, now),
+                        )
+                    })
                     .await;
                 let alive = this.update(cx, |this, cx| {
+                    if permissions != this.permissions {
+                        this.permissions = permissions;
+                        cx.notify();
+                    }
                     // Notified while connected too, so "For 12 min" keeps up.
                     if session.is_some() || this.local.is_some() {
                         let still_ending = session
@@ -1238,6 +1252,75 @@ impl HostsWindow {
         )
     }
 
+    /// A warning when this computer's host lacks a permission, with a
+    /// button to each setting, and Restart for the service: macOS may tell
+    /// a running host about a new permission only when it starts again.
+    fn permissions_banner(
+        &self,
+        service: Option<&ServiceStatus>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let permissions = crate::demo::permissions().or(self.permissions)?;
+        let app = service::app_path().unwrap_or_else(|| "Periscope.app".into());
+        let warning = permissions.warning(&app)?;
+        let theme = cx.theme().clone();
+        let busy = self.host_service.busy.is_some();
+        let mut buttons: Vec<AnyElement> = permissions
+            .missing()
+            .into_iter()
+            .map(|missing| {
+                let (id, url) = match missing {
+                    Missing::Screen => ("open-screen-recording", service::PRIVACY_SETTINGS),
+                    Missing::Input => ("open-accessibility", service::ACCESSIBILITY_SETTINGS),
+                };
+                Button::new(id)
+                    .label(format!("Open {} settings", missing.setting()))
+                    .small()
+                    .on_click(move |_, _, cx| cx.open_url(url))
+                    .into_any_element()
+            })
+            .collect();
+        let installed =
+            service.is_some_and(|status| !matches!(status, ServiceStatus::NotInstalled));
+        if installed {
+            buttons.push(
+                Button::new("permissions-restart")
+                    .label("Restart the host")
+                    .small()
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.confirm_service(ServiceAction::Restart, window, cx)
+                    }))
+                    .into_any_element(),
+            );
+        }
+        Some(
+            h_flex()
+                .items_start()
+                .gap_3()
+                .px_4()
+                .py_3()
+                .rounded_lg()
+                .bg(theme.warning.opacity(0.1))
+                .border_1()
+                .border_color(theme.warning.opacity(0.4))
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .flex_none()
+                        .text_color(theme.warning),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
+                        .child(div().text_sm().child(warning))
+                        .child(h_flex().flex_wrap().gap_2().children(buttons)),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The footer's button to install or remove the host service.
     fn service_footer(
         &self,
@@ -1471,8 +1554,14 @@ impl Render for HostsWindow {
         let typed_address = hosts::looks_like_address(&self.query);
         let now = now();
         let service = self.service_status();
+        let permissions_banner = self.permissions_banner(service.as_ref(), cx);
+        // A host that says what it lacks says more than a guess about why
+        // the service does not show up.
         let service_banner = service
             .as_ref()
+            .filter(|status| {
+                permissions_banner.is_none() || !matches!(status, ServiceStatus::NotRunning)
+            })
             .and_then(|status| self.service_banner(status, cx));
         let service_button = self.service_footer(service.as_ref(), cx);
 
@@ -1591,6 +1680,7 @@ impl Render for HostsWindow {
             .py_5()
             .gap_6()
             .child(search)
+            .children(permissions_banner)
             .children(service_banner)
             .when_some(self.local.as_ref(), |el, (_, local)| {
                 el.child(self.local_banner(local, now, &theme, cx))

@@ -183,7 +183,7 @@ pub fn end_requested(dir: &Path, since: u64) -> bool {
 /// The service writes into a folder that other users can add files to, so
 /// it writes a new file and renames it into place: it never writes through
 /// a file or link someone else left there.
-fn write_file(dir: &Path, name: &str, text: &str) -> anyhow::Result<()> {
+pub(crate) fn write_file(dir: &Path, name: &str, text: &str) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("could not make {}", dir.display()))?;
     let temp = dir.join(format!("{name}.new"));
     let _ = std::fs::remove_file(&temp);

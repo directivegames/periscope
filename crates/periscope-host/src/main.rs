@@ -20,6 +20,7 @@ mod encode;
 #[cfg(windows)]
 mod gpu;
 mod input;
+mod permissions;
 mod screens;
 mod service;
 mod software;
@@ -198,6 +199,9 @@ async fn run() -> anyhow::Result<()> {
     screens::set_dpi_aware();
     let options = parse_args()?;
     let dir = data_dir(&options)?;
+    // Before the service's host waits for permission, so the list can say
+    // what it waits for.
+    permissions::report(status_folder(&options));
     if options.service_helper && !service::prepare_helper(&dir)? {
         return Ok(());
     }

@@ -14,6 +14,7 @@ pub mod keys;
 pub mod launchd;
 pub mod local_session;
 pub mod pairing;
+pub mod permissions;
 pub mod scale;
 pub mod service;
 pub mod trust;

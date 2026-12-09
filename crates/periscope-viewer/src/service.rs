@@ -6,7 +6,10 @@
 
 use periscope_core::service::Installed;
 
-pub use imp::{PRIVACY_SETTINGS, install, offered, read, reinstall, restart, uninstall};
+pub use imp::{
+    ACCESSIBILITY_SETTINGS, PRIVACY_SETTINGS, app_path, install, offered, read, reinstall, restart,
+    uninstall,
+};
 
 /// The installed service, as its launchd file says.
 #[derive(Clone, Debug)]
@@ -39,6 +42,19 @@ mod imp {
     /// System Settings at Privacy & Security > Screen Recording.
     pub const PRIVACY_SETTINGS: &str =
         "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+
+    /// System Settings at Privacy & Security > Accessibility.
+    pub const ACCESSIBILITY_SETTINGS: &str =
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+
+    /// The app this viewer runs from, such as /Applications/periscope.app,
+    /// which is what gets the permissions.
+    pub fn app_path() -> Option<String> {
+        let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+        exe.ancestors()
+            .find(|dir| dir.extension().is_some_and(|ext| ext == "app"))
+            .map(|app| app.display().to_string())
+    }
 
     /// The host next to this viewer, which the service would run.
     fn our_host() -> Option<PathBuf> {
@@ -225,6 +241,11 @@ mod imp {
     use super::{Agent, Outcome};
 
     pub const PRIVACY_SETTINGS: &str = "";
+    pub const ACCESSIBILITY_SETTINGS: &str = "";
+
+    pub fn app_path() -> Option<String> {
+        None
+    }
 
     pub fn offered() -> bool {
         false
