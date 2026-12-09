@@ -4,6 +4,8 @@ Each release has a section here; the release workflow uses it as the release not
 
 ## Unreleased
 
+- On a Mac, Command+Q quits Periscope's list, which also has a Periscope menu now.
+- On a Mac, the host no longer shows up in the Dock as a second Periscope.
 - On a Mac, the host service sees Accessibility permission given while it runs: it starts again after a session without it. Before, it needed restarting by hand.
 
 ## 0.4.3 (2026-12-09)

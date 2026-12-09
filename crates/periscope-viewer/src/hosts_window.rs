@@ -66,6 +66,22 @@ fn load_dark_theme(cx: &mut App) {
     }
 }
 
+actions!(periscope, [Quit]);
+
+/// The app menu, with Quit on Command+Q. Without it, Command+Q does
+/// nothing on a Mac. Windows has no app menu; closing the window quits.
+fn add_menu(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    }
+    cx.set_menus([Menu {
+        name: "Periscope".into(),
+        items: vec![MenuItem::action("Quit Periscope", Quit)],
+        disabled: false,
+    }]);
+}
+
 /// Opens the window and runs until it closes.
 pub fn run(dir: PathBuf, name: String, fingerprint: String) {
     gpui_kit::application()
@@ -73,6 +89,7 @@ pub fn run(dir: PathBuf, name: String, fingerprint: String) {
         .run(move |cx| {
             gpui_kit::init(cx);
             load_dark_theme(cx);
+            add_menu(cx);
             let bounds = Bounds::centered(None, size(px(1000.), px(720.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

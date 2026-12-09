@@ -80,6 +80,25 @@ pub fn set_dpi_aware() {
 #[cfg(not(windows))]
 pub fn set_dpi_aware() {}
 
+/// Keeps the host out of the Dock and the app switcher. On macOS it sits in
+/// Periscope.app, so the system would show it as a second Periscope that
+/// bounces each time the service starts it. Must run on the main thread,
+/// before anything else uses AppKit.
+#[cfg(target_os = "macos")]
+pub fn stay_out_of_dock() {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+
+    let Some(main_thread) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(main_thread);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn stay_out_of_dock() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
