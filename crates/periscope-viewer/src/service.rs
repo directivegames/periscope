@@ -20,7 +20,8 @@ pub struct Agent {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Done,
-    /// The user closed the password dialog.
+    /// The user closed the password dialog. Only macOS asks for one.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Cancelled,
 }
 
