@@ -2,9 +2,12 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
-## 0.4.2 (2026-12-09)
+## 0.4.3 (2026-12-09)
 
 - The macOS version is for Apple silicon only: Intel Macs are no longer supported. The disk image is now `periscope-VERSION-macos-arm64.dmg`, and Macs with Apple silicon update to it as before.
+
+## 0.4.2 (2026-12-09)
+
 - The macOS app is signed with a certificate of its own, so updates keep the Screen Recording and Accessibility permissions. Updating to this version needs them once more.
 - The macOS host's messages about Screen Recording and Accessibility name Periscope, the entry macOS checks, not periscope-host.
 
