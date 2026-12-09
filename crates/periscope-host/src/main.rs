@@ -317,6 +317,11 @@ async fn run() -> anyhow::Result<()> {
             Ok(()) => println!("{peer}: disconnected"),
             Err(err) => println!("{peer}: disconnected: {err:#}"),
         }
+        if options.service_helper && input::lacks_permission() {
+            // A new process sees permission given since this one started.
+            println!("Starting again to see the permission to send input.");
+            std::process::exit(service::RESTART);
+        }
         announcer.set_busy(false);
     }
     Ok(())

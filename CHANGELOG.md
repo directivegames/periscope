@@ -2,6 +2,10 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## Unreleased
+
+- On a Mac, the host service sees Accessibility permission given while it runs: it starts again after a session without it. Before, it needed restarting by hand.
+
 ## 0.4.3 (2026-12-09)
 
 - The macOS version is for Apple silicon only: Intel Macs are no longer supported. The disk image is now `periscope-VERSION-macos-arm64.dmg`, and Macs with Apple silicon update to it as before.

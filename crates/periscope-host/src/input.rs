@@ -9,8 +9,13 @@
 //! it each time input starts, which is every time a viewer connects, so the
 //! host lets it ask once and keeps a note that it did. The note goes when
 //! permission is there, so the host asks again once if an update loses it.
+//!
+//! macOS tells a process about the permission only when it starts, so a
+//! host that found none says so in [`lacks_permission`], and the service's
+//! host starts again after the session to see a new one.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 #[cfg(not(windows))]
@@ -20,6 +25,15 @@ use periscope_core::keys;
 use periscope_core::wire::{InputEvent, MouseButton};
 
 use crate::screens::Rect;
+
+/// Set when input could not start for want of permission.
+static LACKS_PERMISSION: AtomicBool = AtomicBool::new(false);
+
+/// Whether input could not start for want of permission, which this process
+/// cannot see change.
+pub fn lacks_permission() -> bool {
+    LACKS_PERMISSION.load(Ordering::Relaxed)
+}
 
 /// Starts the input thread. Dropping the sender stops it. `asked` is the
 /// note that says the system has asked for permission to send input.
@@ -47,11 +61,12 @@ fn start(asked: &Path) -> anyhow::Result<Enigo> {
             Ok(enigo)
         }
         Err(NewConError::NoPermission) => {
+            LACKS_PERMISSION.store(true, Ordering::Relaxed);
             if ask {
                 let _ = std::fs::write(asked, "");
             }
             anyhow::bail!(
-                "no permission to send input: allow Periscope in System Settings > Privacy & Security > Accessibility, then connect again"
+                "no permission to send input: allow Periscope in System Settings > Privacy & Security > Accessibility. macOS tells the host only when it starts: the service starts it again after this session, and a host you started needs starting again"
             )
         }
         Err(err) => anyhow::bail!("could not start input injection: {err}"),
