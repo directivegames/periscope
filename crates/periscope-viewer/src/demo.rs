@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use periscope_core::hosts::{Recent, RecentHosts, Seen};
 use periscope_core::identity::Fingerprint;
+use periscope_core::local_session::LocalSession;
 use periscope_core::trust::TrustStore;
 
 /// The name and fingerprint the demo's footer shows.
@@ -75,4 +76,20 @@ pub fn prepare(dir: &Path) -> anyhow::Result<Vec<Seen>> {
         seen("meeting-room", 52, Some(9), "windows", 1),
         seen("lab-mac", 60, Some(8), "macos", 1),
     ])
+}
+
+/// A made-up viewer connected to this computer's host for 12 minutes.
+pub fn local_session() -> LocalSession {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    LocalSession {
+        viewer: "anna-laptop".into(),
+        app_version: Some(env!("CARGO_PKG_VERSION").into()),
+        addr: SocketAddr::from(([192, 168, 1, 73], 51234)),
+        since: now.saturating_sub(12 * 60 + 20),
+        updated: now,
+        view_only: false,
+    }
 }

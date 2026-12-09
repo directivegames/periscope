@@ -11,6 +11,10 @@ pub const LABEL: &str = "io.github.directivegames.periscope.host";
 /// Where the agent's file goes.
 pub const AGENT_FILE: &str = "/Library/LaunchAgents/io.github.directivegames.periscope.host.plist";
 
+/// The service's folder: identity, paired viewers, pairing code and log,
+/// shared by every copy of its host.
+pub const DATA_DIR: &str = "/Library/Application Support/periscope";
+
 /// The host's option that says the service started it. The agent's command
 /// line is the program, this, and then the host options given to install.
 pub const HELPER_FLAG: &str = "--service-helper";

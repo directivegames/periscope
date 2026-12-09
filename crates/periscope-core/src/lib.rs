@@ -12,6 +12,7 @@ pub mod hosts;
 pub mod identity;
 pub mod keys;
 pub mod launchd;
+pub mod local_session;
 pub mod pairing;
 pub mod scale;
 pub mod service;

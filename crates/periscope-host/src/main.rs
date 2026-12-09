@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
 use periscope_core::identity::{self, Fingerprint, Identity};
+use periscope_core::local_session::{self, LocalSession};
 use periscope_core::pairing::{Pairing, Role};
 use periscope_core::trust::TrustStore;
 use periscope_core::wire::{self, ControlMessage};
@@ -202,6 +203,8 @@ async fn run() -> anyhow::Result<()> {
         return Ok(());
     }
     let identity = Identity::load_or_create(&dir, "host")?;
+    // Left by a host that stopped while a viewer was connected.
+    local_session::remove(&status_folder(&options));
     let provider = crypto_provider();
     let mut host = Host {
         code: pairing_code(&provider)?,
@@ -433,7 +436,7 @@ async fn serve(
     // The host serves one viewer at a time, so a viewer that stops
     // answering must not hold it for long. Pairing waits for a person to
     // type the code, hence minutes rather than seconds.
-    let (mut send, mut recv) =
+    let (mut send, mut recv, viewer) =
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&conn, host)).await {
             Ok(result) => result?,
             Err(_) => {
@@ -441,6 +444,19 @@ async fn serve(
                 bail!("handshake took too long");
             }
         };
+
+    // So the viewer on this computer can show who is connected.
+    let status = StatusFile::start(
+        status_folder(options),
+        LocalSession {
+            viewer: viewer.name,
+            app_version: (!viewer.version.is_empty()).then_some(viewer.version),
+            addr: conn.remote_address(),
+            since: unix_now(),
+            updated: unix_now(),
+            view_only: options.view_only,
+        },
+    );
 
     // Screens may have come or gone since the last viewer.
     let screens = screens::list()?;
@@ -490,7 +506,15 @@ async fn serve(
     });
 
     let result = loop {
-        match read_message(&mut recv).await {
+        let message = tokio::select! {
+            message = read_message(&mut recv) => message,
+            () = status.ended() => {
+                println!("The session was ended from this computer.");
+                conn.close(ENDED_HERE.into(), b"the session was ended at the host");
+                break Ok(());
+            }
+        };
+        match message {
             Ok(ControlMessage::Input(event)) => {
                 if let Some(input) = &input {
                     let _ = input.send(event);
@@ -605,12 +629,18 @@ impl Video {
     }
 }
 
+/// The viewer, as its `Hello` names it.
+struct Viewer {
+    name: String,
+    version: String,
+}
+
 /// From the viewer's `Hello` to just before `Welcome`: checks the protocol,
 /// and pairs if the viewer is new or asks to.
 async fn handshake(
     conn: &quinn::Connection,
     host: &mut Host,
-) -> anyhow::Result<(quinn::SendStream, quinn::RecvStream)> {
+) -> anyhow::Result<(quinn::SendStream, quinn::RecvStream, Viewer)> {
     let viewer = peer_fingerprint(conn)?;
     let (mut send, mut recv) = conn.accept_bi().await?;
     let (name, pair, version) = match read_message(&mut recv).await? {
@@ -665,7 +695,80 @@ async fn handshake(
             viewer.short()
         );
     }
-    Ok((send, recv))
+    Ok((send, recv, Viewer { name, version }))
+}
+
+/// Where this host says who is connected: see [`local_session`].
+fn status_folder(options: &Options) -> std::path::PathBuf {
+    if options.service_helper {
+        local_session::service_folder()
+    } else {
+        // The same folder the viewer reads, as both use `PERISCOPE_HOME`.
+        identity::data_dir().unwrap_or_else(|_| std::env::temp_dir().join("periscope"))
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The close code when the session is ended from the host's computer.
+const ENDED_HERE: u32 = 2;
+
+/// The session file, written again now and then while a viewer is
+/// connected, and removed when it goes. It also watches for the viewer on
+/// this computer asking to end the session.
+struct StatusFile {
+    dir: std::path::PathBuf,
+    ended: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StatusFile {
+    fn start(dir: std::path::PathBuf, mut session: LocalSession) -> Self {
+        // A request left from an earlier session must not end this one.
+        local_session::remove(&dir);
+        let folder = dir.clone();
+        let ended = Arc::new(tokio::sync::Notify::new());
+        let notify = ended.clone();
+        let task = tokio::spawn(async move {
+            let mut warned = false;
+            let mut tick = 0;
+            loop {
+                if tick % local_session::REFRESH_SECS == 0 {
+                    session.updated = unix_now();
+                    if let Err(err) = local_session::write(&folder, &session)
+                        && !warned
+                    {
+                        eprintln!("could not say who is connected: {err:#}");
+                        warned = true;
+                    }
+                }
+                if local_session::end_requested(&folder, session.since) {
+                    notify.notify_one();
+                    return;
+                }
+                tick += 1;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
+        Self { dir, ended, task }
+    }
+
+    /// Waits until someone at this computer asks to end the session.
+    async fn ended(&self) {
+        self.ended.notified().await;
+    }
+}
+
+impl Drop for StatusFile {
+    fn drop(&mut self) {
+        self.task.abort();
+        local_session::remove(&self.dir);
+    }
 }
 
 /// Why a viewer on another protocol is refused, naming which side to update.

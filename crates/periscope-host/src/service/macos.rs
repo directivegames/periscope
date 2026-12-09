@@ -29,11 +29,10 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use periscope_core::launchd::{self, AGENT_FILE, HELPER_FLAG, LABEL};
+use periscope_core::launchd::{self, AGENT_FILE, DATA_DIR, HELPER_FLAG, LABEL};
 
 use super::{RESTART, code_file};
 
-const DATA_DIR: &str = "/Library/Application Support/periscope";
 /// The admin group's id, the same on every Mac.
 const ADMIN_GID: u32 = 80;
 const FIREWALL: &str = "/usr/libexec/ApplicationFirewall/socketfilterfw";
