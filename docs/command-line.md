@@ -49,9 +49,25 @@ periscope-host service install
 - It adds a firewall rule that lets viewers in on private and work networks, not public ones, and turns on the Windows policy that lets services press Ctrl+Alt+Del (`SoftwareSASGeneration`), if it is off. Group Policy may turn that off again on managed computers.
 - `periscope-host service uninstall` removes the service and the firewall rule, and turns the policy back off if install turned it on. It keeps the pairings.
 
+## The macOS service
+
+To have the host start by itself, also at the login window, click **Install host service** at the bottom of Periscope's list, which asks for an administrator's password, or run this in Terminal:
+
+```bash
+sudo /Applications/periscope.app/Contents/MacOS/periscope-host service install
+```
+
+- Host options go after `install`, such as `service install --view-only --no-update`.
+- It is a launchd agent. macOS runs the host at the login window, as root, and in the session of each administrator who logs in, as that user. Standard users' sessions get no host. With several users logged in, only the session on the screen listens.
+- Every copy shares one identity and one list of paired viewers in `/Library/Application Support/periscope`, which only administrators can open. Its log is `host.log` there. `periscope-host service code` prints its pairing code, though it also shows it on screen when a viewer pairs.
+- The host needs Screen Recording and Accessibility permission. It asks once, then waits until you allow `periscope-host` in System Settings > Privacy & Security. The builds are not signed, so macOS forgets the permission after each update: remove `periscope-host` from the list and add it again. Switching the old entry on is not enough.
+- It lets the host through the macOS firewall, if the firewall is on.
+- `sudo periscope-host service uninstall`, or **Remove host service** in the list, removes the agent and the firewall entry. It keeps the pairings.
+- The list warns when the service's program is gone, when it runs another version of Periscope than the app, when it still runs an older version after an update, and when no host shows up from it. Its buttons reinstall the service with the app's host and the same options, start it again, or open the Screen Recording settings.
+
 ## Updates
 
-- The service looks for a new release when it starts and every 6 hours, downloads it, and installs it as soon as no viewer is connected.
+- The service looks for a new release when it starts and every 6 hours, downloads it, and installs it as soon as no viewer is connected. On macOS it replaces the app as soon as the download is done, and the host starts again as soon as no viewer is connected.
 - A host you start yourself only says that there is a new release, since a viewer may be using it.
 - The viewer looks when its list opens and when you click Check for updates. Update downloads the new release, and Restart to update installs it and opens the viewer again. On Windows that runs the setup, which asks for administrator rights and updates the host and the service too. A viewer started from the command line only says that there is a new release.
 

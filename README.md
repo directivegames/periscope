@@ -18,9 +18,11 @@ The builds are not code-signed, so SmartScreen and Gatekeeper warn the first tim
 
 ## Use it
 
-1. On the computer to control, start the host, or install it as a service. On a Mac, run `/Applications/periscope.app/Contents/MacOS/periscope-host` in Terminal, and give it Screen Recording and Accessibility permission when it asks.
+1. On the computer to control, start the host, or install it as a service. On a Mac, click **Install host service** at the bottom of Periscope's list to have the host start by itself, also at the login window, or run `/Applications/periscope.app/Contents/MacOS/periscope-host` in Terminal. Give it Screen Recording and Accessibility permission when it asks.
 2. On the computer you sit at, open Periscope. It lists the hosts on your network.
 3. The first time, click **Pair**. The host shows a six-digit code on its screen; type it in the viewer. After that the two remember each other, and **Connect** is enough.
+
+On a Mac with the host service, the list also warns when the service is not running, runs another version, or has not started again since an update, and offers to fix it.
 
 The list shows each paired host as online, in use by another viewer, or offline, with its screens, its Periscope version and when you last used it. If the two computers have versions that cannot work together, the host's card says which one to update. **Forget** unpairs a host. The sun and moon button in the header picks a light or dark look, or follows the system. To reach a host that is not listed, such as one on another network, type its address in the search box and press Enter.
 
@@ -35,7 +37,7 @@ In a session:
 
 ## Updates
 
-Installed copies update themselves from GitHub releases. The Windows service installs a new version within 6 hours, when no viewer is connected. The viewer looks when it opens, or when you click **Check for updates**. **Update** downloads the new version, and **Restart to update** installs it and opens Periscope again. On Windows that asks for administrator rights.
+Installed copies update themselves from GitHub releases. The service installs a new version within 6 hours, when no viewer is connected. The viewer looks when it opens, or when you click **Check for updates**. **Update** downloads the new version, and **Restart to update** installs it and opens Periscope again. On Windows that asks for administrator rights.
 
 ## Limits
 
@@ -43,10 +45,11 @@ Installed copies update themselves from GitHub releases. The Windows service ins
 - One host screen at a time.
 - Copying shares text up to 1 MB, pictures up to 64 MB, and up to 512 MB of files at a time. Bigger copies stay on their own computer.
 - On Windows without the service, input does not reach the lock screen, UAC prompts or windows running as administrator.
-- macOS: the host does not send its pointer yet, and does not run at the login window or start by itself.
+- macOS: the host does not send its pointer yet.
+- macOS: the service runs the host only in administrators' sessions, and has not been tried at the login window yet. The builds are not signed, so after each update macOS forgets the Screen Recording permission: remove `periscope-host` from the list in System Settings and add it again.
 
 ## More
 
-- [docs/command-line.md](docs/command-line.md): every option, the Windows service by hand, and where pairings are kept.
+- [docs/command-line.md](docs/command-line.md): every option, the services by hand, and where pairings are kept.
 - [docs/development.md](docs/development.md): building, testing and releasing Periscope.
 - [docs/design.md](docs/design.md): how it works.

@@ -19,6 +19,7 @@ mod keymap;
 #[cfg(windows)]
 mod mf_decode;
 mod net;
+mod service;
 mod update;
 mod window;
 

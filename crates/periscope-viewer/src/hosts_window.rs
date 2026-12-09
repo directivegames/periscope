@@ -15,7 +15,7 @@ use std::io::{BufRead, BufReader, Read, Write as _};
 use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
 use std::rc::Rc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -32,9 +32,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use periscope_core::hosts::{self, Entry, RecentHosts, Seen, Status};
 use periscope_core::identity::Fingerprint;
+use periscope_core::service::{self as service_status, Status as ServiceStatus};
 use periscope_core::trust::TrustStore;
 
 use crate::discover::{self, Change};
+use crate::service::{self, Outcome};
 use crate::update::{self, State as UpdateState};
 
 /// Sends the pair dialog's code; false while the code is not six digits.
@@ -190,6 +192,34 @@ enum News {
     },
 }
 
+/// How long the list waits for this computer's service host to show up on
+/// the network before it says the service is not running.
+const SERVICE_WAIT: Duration = Duration::from_secs(10);
+
+/// What the list knows about the host service on this computer (macOS).
+struct HostService {
+    /// Whether the list offers it: on macOS, with the host next to the app.
+    offered: bool,
+    /// What its launchd file says: `None` until read, then `Some(None)`
+    /// when it is not installed.
+    agent: Option<Option<service::Agent>>,
+    /// An action under way, for the footer.
+    busy: Option<&'static str>,
+    /// When the list began to wait for the service's host to show up.
+    since: Instant,
+    _task: Option<Task<()>>,
+    _timer: Option<Task<()>>,
+}
+
+/// What a button asks of the host service.
+#[derive(Clone, Copy)]
+enum ServiceAction {
+    Install,
+    Reinstall,
+    Remove,
+    Restart,
+}
+
 struct HostsWindow {
     dir: PathBuf,
     /// This machine's name, which the list leaves out.
@@ -211,6 +241,7 @@ struct HostsWindow {
     update: UpdateState,
     /// A check or download. Dropping it stops listening for the answer.
     _update_task: Option<Task<()>>,
+    host_service: HostService,
     _browse: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -290,6 +321,14 @@ impl HostsWindow {
             news,
             update: UpdateState::Idle,
             _update_task: None,
+            host_service: HostService {
+                offered: demo_hosts.is_none() && service::offered(),
+                agent: None,
+                busy: None,
+                since: Instant::now(),
+                _task: None,
+                _timer: None,
+            },
             _browse: None,
             _tasks: tasks,
             _subscriptions: Vec::new(),
@@ -309,6 +348,7 @@ impl HostsWindow {
             Some(hosts) => this.seen = hosts,
             None => this.browse(cx),
         }
+        this.read_service(cx);
         this
     }
 
@@ -316,6 +356,7 @@ impl HostsWindow {
     /// it next hears from mDNS and finds no one listening.
     fn browse(&mut self, cx: &mut Context<Self>) {
         self.seen.clear();
+        self.wait_for_service(cx);
         let (tx, mut rx) = unbounded::<Change>();
         let spawned = std::thread::Builder::new()
             .name("mdns".into())
@@ -748,6 +789,256 @@ impl HostsWindow {
         }
     }
 
+    /// Reads what the host service's launchd file says, on a thread of its
+    /// own: it runs the service's program to ask its version.
+    fn read_service(&mut self, cx: &mut Context<Self>) {
+        if !self.host_service.offered {
+            return;
+        }
+        let task = cx.background_spawn(async move { service::read() });
+        self.host_service._task = Some(cx.spawn(async move |this, cx| {
+            let agent = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.host_service.agent = Some(agent);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Starts waiting for the service's host to show up on the network, and
+    /// looks again once the wait is over.
+    fn wait_for_service(&mut self, cx: &mut Context<Self>) {
+        self.host_service.since = Instant::now();
+        self.host_service._timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(SERVICE_WAIT + Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
+    }
+
+    /// The host service's state, or `None` when the list does not offer it
+    /// or has not read it yet.
+    fn service_status(&self) -> Option<ServiceStatus> {
+        let service = &self.host_service;
+        let agent = service.agent.as_ref().filter(|_| service.offered)?;
+        let running = self
+            .seen
+            .iter()
+            .find(|seen| seen.name == self.name && seen.service)
+            .and_then(|seen| seen.app_version.as_deref());
+        Some(service_status::status(
+            agent.as_ref().map(|agent| &agent.installed),
+            env!("CARGO_PKG_VERSION"),
+            running,
+            service.since.elapsed() >= SERVICE_WAIT,
+        ))
+    }
+
+    /// Asks before installing or removing the service, then does it.
+    fn confirm_service(
+        &mut self,
+        action: ServiceAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (title, body, label): (SharedString, SharedString, &'static str) = match action {
+            ServiceAction::Install => (
+                "Install the host service?".into(),
+                "Paired viewers can then see and control this Mac, also at the login window. It starts by itself, in the sessions of administrators. macOS asks for an administrator's password, then for Screen Recording permission.".into(),
+                "Install",
+            ),
+            ServiceAction::Remove => (
+                "Remove the host service?".into(),
+                "Viewers can then reach this Mac only while someone runs the host by hand. Its paired viewers are kept.".into(),
+                "Remove",
+            ),
+            ServiceAction::Reinstall | ServiceAction::Restart => {
+                self.run_service(action, cx);
+                return;
+            }
+        };
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert.title(title.clone()).description(body.clone()).footer(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("service-cancel")
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("service-ok")
+                            .label(label)
+                            .when(matches!(action, ServiceAction::Remove), |b| {
+                                b.with_variant(ButtonVariant::Danger)
+                            })
+                            .when(matches!(action, ServiceAction::Install), |b| b.primary())
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let _ = this.update(cx, |this, cx| this.run_service(action, cx));
+                            }),
+                    ),
+            )
+        });
+    }
+
+    /// Does `action` on a thread of its own; macOS may ask for a password
+    /// meanwhile. Then reads the service again.
+    fn run_service(&mut self, action: ServiceAction, cx: &mut Context<Self>) {
+        if self.host_service.busy.is_some() {
+            return;
+        }
+        let host_args = self
+            .host_service
+            .agent
+            .clone()
+            .flatten()
+            .map(|agent| agent.host_args)
+            .unwrap_or_default();
+        self.host_service.busy = Some(match action {
+            ServiceAction::Install => "Installing the host service…",
+            ServiceAction::Reinstall => "Reinstalling the host service…",
+            ServiceAction::Remove => "Removing the host service…",
+            ServiceAction::Restart => "Restarting the host service…",
+        });
+        let task = cx.background_spawn(async move {
+            match action {
+                ServiceAction::Install => service::install(&host_args),
+                ServiceAction::Reinstall => service::reinstall(&host_args),
+                ServiceAction::Remove => service::uninstall(),
+                ServiceAction::Restart => service::restart().map(|()| Outcome::Done),
+            }
+        });
+        self.host_service._task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.host_service.busy = None;
+                match result {
+                    Ok(Outcome::Done) => this.wait_for_service(cx),
+                    Ok(Outcome::Cancelled) => {}
+                    Err(err) => {
+                        this.error =
+                            Some(format!("Could not change the host service: {err:#}").into());
+                    }
+                }
+                this.read_service(cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// A warning about the host service, with what can fix it.
+    fn service_banner(&self, status: &ServiceStatus, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let warning = status.warning(env!("CARGO_PKG_VERSION"))?;
+        let theme = cx.theme().clone();
+        let busy = self.host_service.busy.is_some();
+        let button =
+            |id: &'static str,
+             label: &'static str,
+             action: ServiceAction,
+             cx: &mut Context<Self>| {
+                Button::new(id)
+                    .label(label)
+                    .small()
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.confirm_service(action, window, cx)
+                    }))
+                    .into_any_element()
+            };
+        let mut buttons = Vec::new();
+        match status {
+            ServiceStatus::ProgramMissing { .. } | ServiceStatus::OtherVersion { .. } => {
+                buttons.push(button(
+                    "service-reinstall",
+                    "Reinstall",
+                    ServiceAction::Reinstall,
+                    cx,
+                ));
+            }
+            ServiceStatus::NotRestarted { .. } => {
+                buttons.push(button(
+                    "service-restart",
+                    "Restart now",
+                    ServiceAction::Restart,
+                    cx,
+                ));
+            }
+            ServiceStatus::NotRunning => {
+                buttons.push(
+                    Button::new("service-privacy")
+                        .label("Open Privacy settings")
+                        .small()
+                        .on_click(|_, _, cx| cx.open_url(service::PRIVACY_SETTINGS))
+                        .into_any_element(),
+                );
+                buttons.push(button(
+                    "service-restart",
+                    "Restart",
+                    ServiceAction::Restart,
+                    cx,
+                ));
+            }
+            _ => {}
+        }
+        Some(
+            h_flex()
+                .gap_3()
+                .px_4()
+                .py_3()
+                .rounded_lg()
+                .bg(theme.warning.opacity(0.1))
+                .border_1()
+                .border_color(theme.warning.opacity(0.4))
+                .child(Icon::new(IconName::TriangleAlert).text_color(theme.warning))
+                .child(div().flex_1().text_sm().child(warning))
+                .children(buttons)
+                .into_any_element(),
+        )
+    }
+
+    /// The footer's button to install or remove the host service.
+    fn service_footer(
+        &self,
+        status: Option<&ServiceStatus>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let status = status?;
+        if let Some(busy) = self.host_service.busy {
+            return Some(
+                h_flex()
+                    .flex_none()
+                    .gap_2()
+                    .child(Spinner::new().xsmall())
+                    .child(busy)
+                    .into_any_element(),
+            );
+        }
+        let (label, action) = match status {
+            ServiceStatus::NotInstalled => ("Install host service", ServiceAction::Install),
+            _ => ("Remove host service", ServiceAction::Remove),
+        };
+        Some(
+            Button::new("service")
+                .label(label)
+                .ghost()
+                .xsmall()
+                .flex_none()
+                .on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.confirm_service(action, window, cx)
+                    }),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Asks before forgetting a paired host, then forgets it.
     fn forget(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         let Some(fingerprint) = entry.fingerprint else {
@@ -884,6 +1175,11 @@ impl Render for HostsWindow {
         let theme = cx.theme().clone();
         let typed_address = hosts::looks_like_address(&self.query);
         let now = now();
+        let service = self.service_status();
+        let service_banner = service
+            .as_ref()
+            .and_then(|status| self.service_banner(status, cx));
+        let service_button = self.service_footer(service.as_ref(), cx);
 
         let header = h_flex()
             .px_6()
@@ -1000,6 +1296,7 @@ impl Render for HostsWindow {
             .py_5()
             .gap_6()
             .child(search)
+            .children(service_banner)
             .children(others)
             .when_some(self.error.clone(), |el, error| {
                 el.child(
@@ -1067,7 +1364,13 @@ impl Render for HostsWindow {
             .border_color(theme.border)
             .text_xs()
             .text_color(theme.muted_foreground)
-            .child(div().flex_none().child(self.me.clone()))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_3()
+                    .child(self.me.clone())
+                    .children(service_button),
+            )
             .child(
                 h_flex()
                     .flex_1()

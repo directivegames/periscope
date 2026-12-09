@@ -2,6 +2,12 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## Unreleased
+
+- On macOS the host can run as a service: `sudo periscope-host service install` starts it by itself at the login window and in administrators' sessions. It has not been tried at the login window yet.
+- The macOS service asks for Screen Recording permission once, then waits for it.
+- On a Mac, the list's **Install host service** button sets up the service, and **Remove host service** removes it. The list warns when the service is not running, runs another version, or has not started again since an update, and offers to fix it.
+
 ## 0.3.0 (2026-12-09)
 
 - The dark theme uses GitHub Dark's colours, as grit does.

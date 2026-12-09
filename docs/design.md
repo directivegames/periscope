@@ -61,8 +61,8 @@ The mDNS announcement carries the host's fingerprint, so the viewer can list pai
 
 **macOS**
 
-- The host needs Screen Recording and Accessibility permission. macOS ties these to the code signature, so an unsigned build is asked again after each rebuild. Sign early.
-- The login screen needs a LaunchDaemon plus a per-user agent.
+- The host needs Screen Recording and Accessibility permission. macOS ties these to the code signature, so an unsigned build is asked again after each rebuild, and after each update: releases are signed ad hoc. Switching the old entry on in System Settings does not help; it has to be removed and the program added again. Sign early.
+- Only a launchd agent loaded at the login window can capture it; a daemon cannot capture the screen. See "Step 5 results".
 
 **Windows**
 
@@ -77,7 +77,7 @@ The mDNS announcement carries the host's fingerprint, so the viewer can list pai
 2. **Done.** Pairing and certificate pinning. See "Pairing" above and "Step 2 results" below.
 3. Hardware encode and decode, and a GPU-only frame path. **Done on Windows**, see "Step 3 results" below. Left: VideoToolbox on macOS, and drawing the decoded texture without copying it to memory.
 4. **Done.** Clipboard, several monitors, cursor channel. See "Step 4 results" below.
-5. Running as a service: secure desktop on Windows, login screen on macOS. **Done on Windows**, see "Step 5 results" below. Left: macOS.
+5. Running as a service: secure desktop on Windows, login screen on macOS. **Done**, see "Step 5 results" below. Left on macOS: trying the login window and switching users.
 6. **Done.** Installers and updates. See "Releases and updates" below.
 7. **Done.** A window that lists the hosts. See "The host list" below.
 
@@ -183,7 +183,29 @@ Checked with the service installed and accepting input: `--ctrl-alt-del` brought
 
 Not checked yet: clicking on the secure desktop from a viewer (the tests sent no mouse input), switching users, the login screen after a restart before anyone signs in, and a viewer on another machine through the firewall rule.
 
-**macOS.** [platform/macos/com.periscope.host.plist](../platform/macos/com.periscope.host.plist) is a launchd agent for `/Library/LaunchAgents`, loaded both at the login window (as root) and in each user's session. Not tested: nobody has run periscope on a Mac yet.
+**macOS.** `sudo periscope-host service install` writes a launchd agent, `/Library/LaunchAgents/io.github.directivegames.periscope.host.plist` (`periscope-host/src/service/macos.rs`; the file's text comes from `periscope_core::launchd`).
+
+- Apple lets only an agent capture the login window, so there is no daemon. The agent is loaded for the `LoginWindow` and `Aqua` session types: launchd runs `periscope-host --service-helper` at the login window as root, and in each user's session as that user.
+- All copies share `/Library/Application Support/periscope`: the identity, paired viewers, pairing code and log. It belongs to root and the `admin` group, mode 770, and the agent's `Umask` of 007 keeps what each copy writes usable by the group. So viewers see one host, whoever is logged in. A standard user's copy cannot open the folder, so it quits without an error and launchd leaves it stopped: the service runs only in administrators' sessions. Every administrator can read the host's key, as they could with sudo anyway.
+- With fast user switching, several sessions run at once, each with a copy, but only one may listen on the port. A copy waits until its user owns `/dev/console` (root at the login window), and quits with code 75 when that changes. launchd starts the host again only after a failure (`KeepAlive` with `SuccessfulExit` false), so that copy goes back to waiting.
+- A copy without Screen Recording permission would fail, be started again 10 seconds later, and ask again each time. So it checks with `CGPreflightScreenCaptureAccess`, which never asks, asks with `CGRequestScreenCaptureAccess` only once per user (a note in the folder says it did), and waits. After a minute it quits, so that a fresh copy checks, in case macOS does not tell a running process.
+- The service's host installs updates itself: the new bundle replaces the old one once downloaded, as the viewer's does, and the host quits with code 75 between viewers, so launchd starts the new version.
+- The install lets the host through the application firewall (`socketfilterfw`): nobody could answer its question at the login window.
+- The viewer's list can install and remove the service (`periscope-viewer/src/service.rs`). It runs `periscope-host service install` from the app's own bundle through `osascript` and `do shell script … with administrator privileges`, so macOS asks for the password in its own dialog. Closing that dialog is not an error.
+- The list also checks the service: it reads the agent's command line back (`launchd::program_arguments`), asks that program its version, and looks for this computer's host among the ones announced with `service=1`. `periscope_core::service` decides what that means: the program is gone, it is another version, the running host is older (not started again since the update), or no host shows up within 10 seconds. Reinstall keeps the host options. Restart is `launchctl kickstart -k` in the user's own session, so it needs no password.
+
+Checked on one Mac (Apple silicon), with the service installed view-only from a development build:
+
+- launchd started the host in the logged-in session. A viewer on the same Mac paired with the code from `periscope-host service code` and saved a frame.
+- Killed, the host was started again. `service uninstall` stopped it and removed the agent and the firewall entry.
+- Without Screen Recording permission, macOS asked once, and the copies started after that waited without asking.
+
+Found on the way:
+
+- launchd makes the log file without the agent's umask, so only its first user could write to it. `install` makes it first.
+- After a rebuild, the entry for the old build stays in System Settings, and switching it on does not let the new build in. Hence the advice to remove it and add it again.
+
+Not checked yet: the login window (logging out would have stopped the test), switching users, a standard user's session, an update, input (Accessibility) and a viewer on another machine.
 
 ## The host list
 
@@ -207,7 +229,7 @@ A `v*` tag builds both installers on GitHub Actions (`.github/workflows/release.
 
 The programs update themselves (`crates/periscope-update`). They ask GitHub's API for the latest release, ignore drafts and pre-releases, pick the file for this platform, and check it against `SHA256SUMS.txt` before using it. Only copies the installer put in place update: a folder with `unins000.exe` on Windows, an app bundle on macOS.
 
-- The **service's host** checks when it starts and every 6 hours. It downloads a newer release into `%ProgramData%\periscope\updates`, which only administrators can change, and runs the setup with `/VERYSILENT` between viewers, so an update never ends a session. The setup stops the service, which ends that host. If the host is still there when the setup ends, the update failed, and it says so in the log.
+- The **service's host** checks when it starts and every 6 hours. On Windows it downloads a newer release into `%ProgramData%\periscope\updates`, which only administrators can change, and runs the setup with `/VERYSILENT` between viewers, so an update never ends a session. The setup stops the service, which ends that host. If the host is still there when the setup ends, the update failed, and it says so in the log. On macOS it replaces the bundle once downloaded and quits between viewers, and launchd starts the new version.
 - A **host started by hand** only prints that a release is out, with the page and `periscope-host --update`: it may be in a session, and a setup would need an administrator prompt.
 - The **viewer** checks when its list opens, and downloads when the user clicks Update. On Windows, Restart to update runs the setup with `/SILENT /RELAUNCH=yes` and quits: the setup shows the administrator prompt and a progress bar, stops and starts the service if there is one, and starts the viewer again as the user. On macOS the download replaces the bundle at once (copy next to it, then two renames), and Restart to update opens the new one. A viewer started from the command line only prints that there is a new release.
 

@@ -6,8 +6,9 @@
 //! H.264 datagrams, tells the viewer where its pointer is, shares clipboard
 //! text, and applies the input the viewer sends back. One viewer at a time.
 //!
-//! On Windows it can also run as a service (`periscope-host service`), which
-//! reaches the lock screen and UAC prompts too.
+//! It can also run as a service (`periscope-host service`), which starts by
+//! itself and reaches the lock screen and UAC prompts on Windows, and the
+//! login window on macOS.
 
 mod announce;
 mod capture;
@@ -19,7 +20,6 @@ mod encode;
 mod gpu;
 mod input;
 mod screens;
-#[cfg(windows)]
 mod service;
 mod software;
 mod update;
@@ -51,7 +51,8 @@ struct Options {
     clipboard: bool,
     video: capture::Settings,
     forget_viewers: bool,
-    /// Started by the Windows service, as SYSTEM in the user's session.
+    /// Started by the service: on Windows as SYSTEM in the user's session,
+    /// on macOS by launchd at the login window or in a user's session.
     service_helper: bool,
     /// Do not look for new releases.
     no_update: bool,
@@ -141,7 +142,7 @@ fn parse_args() -> anyhow::Result<Options> {
                 println!("--update          install the latest release, if newer, then quit");
                 println!("--version         print the version, then quit");
                 println!();
-                println!("periscope-host service    run as a Windows service; see its help");
+                println!("periscope-host service    run as a service; see its help");
                 std::process::exit(0);
             }
             other => bail!("unknown argument {other}; try --help"),
@@ -153,7 +154,7 @@ fn parse_args() -> anyhow::Result<Options> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
-        Some("service") => service_command(&args[1..]),
+        Some("service") => service::command(&args[1..]),
         Some("--version") => {
             println!("periscope-host {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -169,46 +170,21 @@ fn main() {
     }
 }
 
-#[cfg(windows)]
-fn service_command(args: &[String]) -> anyhow::Result<()> {
-    service::command(args)
-}
-
-#[cfg(not(windows))]
-fn service_command(_args: &[String]) -> anyhow::Result<()> {
-    bail!("`periscope-host service` is for Windows; on macOS, see docs/design.md")
-}
-
 /// Presses Ctrl+Alt+Del for the viewer. Windows takes it only from a
 /// service, so the host asks the one that started it.
-#[cfg(windows)]
 fn ctrl_alt_del(options: &Options) {
-    if !options.service_helper {
-        println!("Ctrl+Alt+Del needs the host to run as a service; see `periscope-host service`");
-        return;
-    }
-    match service::request_ctrl_alt_del() {
+    match service::request_ctrl_alt_del(options.service_helper) {
         Ok(()) => println!("Asked the service for Ctrl+Alt+Del"),
-        Err(err) => eprintln!("could not press Ctrl+Alt+Del: {err:#}"),
+        Err(err) => println!("Could not press Ctrl+Alt+Del: {err:#}"),
     }
-}
-
-#[cfg(not(windows))]
-fn ctrl_alt_del(_options: &Options) {
-    println!("Ctrl+Alt+Del is only for Windows hosts");
 }
 
 /// Where the identity and paired viewers live. The service's host keeps
 /// its own, apart from any user's.
 fn data_dir(options: &Options) -> anyhow::Result<std::path::PathBuf> {
-    #[cfg(windows)]
     if options.service_helper {
         return Ok(service::data_dir());
     }
-    anyhow::ensure!(
-        !options.service_helper,
-        "--service-helper is only for the Windows service"
-    );
     identity::data_dir()
 }
 
@@ -216,6 +192,9 @@ async fn run() -> anyhow::Result<()> {
     screens::set_dpi_aware();
     let options = parse_args()?;
     let dir = data_dir(&options)?;
+    if options.service_helper && !service::prepare_helper(&dir)? {
+        return Ok(());
+    }
     let mut trusted = TrustStore::load(&dir.join("trusted-viewers.txt"))?;
     if options.forget_viewers {
         trusted.clear()?;
@@ -232,7 +211,6 @@ async fn run() -> anyhow::Result<()> {
         code_file: None,
         failed_pairings: 0,
     };
-    #[cfg(windows)]
     if options.service_helper {
         host.code_file = Some(service::code_file(&dir));
     }
@@ -709,13 +687,11 @@ fn mismatch(protocol: u32, viewer_version: &str) -> String {
 }
 
 /// Where copies of files from the viewer go, ready to paste. The service
-/// runs as SYSTEM, whose temp folder the person at the screen cannot open.
+/// decides for its host: on Windows it runs as SYSTEM, whose temp folder the
+/// person at the screen cannot open.
 fn clipboard_folder(options: &Options) -> std::path::PathBuf {
     if options.service_helper {
-        std::env::var_os("ProgramData")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"))
-            .join("periscope-clipboard")
+        service::clipboard_folder()
     } else {
         std::env::temp_dir().join("periscope-clipboard")
     }

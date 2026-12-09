@@ -38,6 +38,7 @@ cargo test --workspace --locked
 - Both programs take `--software`, so all four pairs of GPU and software paths can be checked. They must work together.
 - Set `PERISCOPE_HOME` to a temp folder, a different one for the host and the viewer, so tests do not change your own pairings.
 - Where the installed service already runs, give the test host `--port 47810 --name test-host`, so the two do not clash on the port or in the viewer's list. The list leaves out a host with this computer's name.
+- On macOS a rebuilt host is a new program to Screen Recording. The service's host then waits for permission: remove `periscope-host` from the list in System Settings and add the new build.
 
 ## Environment variables
 

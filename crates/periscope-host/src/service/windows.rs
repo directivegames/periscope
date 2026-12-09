@@ -26,6 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+
+use super::code_file;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
     ERROR_SUCCESS, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LocalFree, NO_ERROR, SetHandleInformation,
@@ -101,9 +103,18 @@ pub fn data_dir() -> PathBuf {
         .join("periscope")
 }
 
-/// Where the service's host writes its pairing code, for `service code`.
-pub fn code_file(dir: &Path) -> PathBuf {
-    dir.join("pairing-code.txt")
+/// Where copies of files from the viewer go, ready to paste. The host runs
+/// as SYSTEM, whose temp folder the person at the screen cannot open.
+pub fn clipboard_folder() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("periscope-clipboard")
+}
+
+/// Nothing to check: the service starts the host only where it can run.
+pub fn prepare_helper(_dir: &Path) -> anyhow::Result<bool> {
+    Ok(true)
 }
 
 fn log_file(dir: &Path) -> PathBuf {
@@ -368,8 +379,12 @@ fn write_policy(value: Option<u32>) -> anyhow::Result<()> {
         .context("could not change the SoftwareSASGeneration policy")
 }
 
-/// Asks the service to press Ctrl+Alt+Del. For the host it started.
-pub fn request_ctrl_alt_del() -> anyhow::Result<()> {
+/// Asks the service to press Ctrl+Alt+Del. Only a host the service
+/// started (`service_helper`) can.
+pub fn request_ctrl_alt_del(service_helper: bool) -> anyhow::Result<()> {
+    if !service_helper {
+        bail!("Ctrl+Alt+Del needs the host to run as a service; see `periscope-host service`");
+    }
     unsafe {
         let event = OpenEventW(EVENT_MODIFY_STATE, false, CTRL_ALT_DEL_EVENT)
             .context("could not reach the service")?;

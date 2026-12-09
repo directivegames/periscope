@@ -5924,6 +5924,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "enigo",
+ "libc",
  "mdns-sd",
  "openh264",
  "periscope-clipboard",
@@ -5959,6 +5960,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "image",
+ "libc",
  "mdns-sd",
  "openh264",
  "periscope-clipboard",

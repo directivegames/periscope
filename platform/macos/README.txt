@@ -13,6 +13,11 @@ Getting started
    It shows a pairing code when a viewer asks to pair. Give it Screen
    Recording and Accessibility permission in System Settings > Privacy &
    Security when it asks.
+   To have the host start by itself, also at the login window, click
+   Install host service at the bottom of Periscope's list. It runs in
+   administrators' sessions only. Remove host service removes it. After each update, remove periscope-host from Screen Recording in
+   System Settings and add it again: the builds are not signed, so macOS
+   forgets the permission.
 3. On the machine you sit at, open periscope.app. It lists the hosts on
    the network. Pair asks for the code the first time; after that,
    Connect.

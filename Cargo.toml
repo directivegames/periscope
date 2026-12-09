@@ -28,6 +28,8 @@ anyhow = "1.0.105"
 arboard = { version = "3.7.0", default-features = false }
 enigo = "0.6.1"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+# The same version as in the lock file, which other crates already use.
+libc = "0.2.191"
 mdns-sd = "0.22.1"
 openh264 = "0.9.10"
 periscope-clipboard = { path = "crates/periscope-clipboard" }
