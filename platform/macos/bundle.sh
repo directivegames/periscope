@@ -2,11 +2,10 @@
 # Builds target/macos/periscope.app: the viewer (the app's program), the
 # host next to it, and the icon, signed ad hoc (or with $SIGN_IDENTITY).
 #
-#   platform/macos/bundle.sh [--universal]
+#   platform/macos/bundle.sh
 #
-# --universal  builds for Apple silicon and Intel (needs both Rust targets:
-#              rustup target add aarch64-apple-darwin x86_64-apple-darwin);
-#              otherwise only for this Mac's architecture.
+# Builds for Apple silicon only: periscope does not support Intel Macs. On
+# an Intel Mac, add the target first: rustup target add aarch64-apple-darwin.
 #
 # Environment:
 #   BUNDLE_ID      bundle identifier (default io.github.directivegames.periscope)
@@ -28,43 +27,26 @@ SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 # ScreenCaptureKit, which the host uses, came in macOS 12.3.
 export MACOSX_DEPLOYMENT_TARGET=12.3
 
-universal=0
+target=aarch64-apple-darwin
 for arg in "$@"; do
     case "$arg" in
-        --universal) universal=1 ;;
-        -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
-
-if [[ $universal == 1 ]]; then
-    targets=(aarch64-apple-darwin x86_64-apple-darwin)
-else
-    case "$(uname -m)" in
-        arm64) targets=(aarch64-apple-darwin) ;;
-        x86_64) targets=(x86_64-apple-darwin) ;;
-        *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
-    esac
-fi
 
 version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$root/Cargo.toml")"
 app="$root/target/macos/periscope.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
-for target in "${targets[@]}"; do
-    echo "== Rust ($target)"
-    cargo build --manifest-path "$root/Cargo.toml" --release --locked --target "$target" \
-        -p periscope-viewer -p periscope-host
-done
+echo "== Rust ($target)"
+cargo build --manifest-path "$root/Cargo.toml" --release --locked --target "$target" \
+    -p periscope-viewer -p periscope-host
 
 echo "== Bundle"
 for program in periscope periscope-host; do
-    binaries=()
-    for target in "${targets[@]}"; do
-        binaries+=("$root/target/$target/release/$program")
-    done
-    lipo -create "${binaries[@]}" -output "$app/Contents/MacOS/$program"
+    cp "$root/target/$target/release/$program" "$app/Contents/MacOS/$program"
 done
 sed -e "s/@BUNDLE_ID@/$BUNDLE_ID/g" -e "s/@VERSION@/$version/g" \
     "$here/Info.plist" > "$app/Contents/Info.plist"

@@ -28,10 +28,12 @@ pub struct Asset {
 /// in order of preference (see `cargo xtask dist`).
 pub fn asset_suffixes() -> &'static [&'static str] {
     if cfg!(target_os = "macos") {
+        // Releases up to 0.3.0 had one disk image for Apple silicon and
+        // Intel; later ones are for Apple silicon only.
         if cfg!(target_arch = "aarch64") {
-            &["-macos-universal.dmg", "-macos-arm64.dmg"]
+            &["-macos-arm64.dmg", "-macos-universal.dmg"]
         } else {
-            &["-macos-universal.dmg", "-macos-x86_64.dmg"]
+            &["-macos-universal.dmg"]
         }
     } else if cfg!(target_arch = "aarch64") {
         &["-windows-arm64-setup.exe"]

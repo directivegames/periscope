@@ -2,7 +2,7 @@
 //! `.cargo/config.toml`).
 //!
 //! ```text
-//! cargo xtask dist [--universal] [--no-installer]
+//! cargo xtask dist [--no-installer]
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -10,12 +10,12 @@ use std::process::Command;
 
 const USAGE: &str = "\
 Usage:
-  cargo xtask dist [--universal] [--no-installer]
+  cargo xtask dist [--no-installer]
       Build the release installer for this platform in target/dist/ from the
       files staged in target/dist/<name>/:
       Windows: periscope.exe and periscope-host.exe; macOS: periscope.app
-      with both programs (via platform/macos/bundle.sh; --universal for
-      Apple silicon + Intel). Both with README.txt.
+      with both programs (via platform/macos/bundle.sh, for Apple
+      silicon only). Both with README.txt.
       The installer: Windows <name>-setup.exe (Inno Setup 6,
       platform/windows/installer.iss), macOS <name>.dmg (hdiutil).
       --no-installer stops after staging.
@@ -52,11 +52,9 @@ struct Build {
 }
 
 fn dist(args: &[String]) -> Result<(), String> {
-    let mut universal = false;
     let mut no_installer = false;
     for a in args {
         match a.as_str() {
-            "--universal" => universal = true,
             "--no-installer" => no_installer = true,
             other => return Err(format!("unknown option {other}\n\n{USAGE}")),
         }
@@ -66,12 +64,9 @@ fn dist(args: &[String]) -> Result<(), String> {
     let dist = root.join("target").join("dist");
 
     let build = if cfg!(windows) {
-        if universal {
-            return Err("--universal is for macOS".into());
-        }
         build_windows(&root, &version)?
     } else if cfg!(target_os = "macos") {
-        build_macos(&root, &version, universal)?
+        build_macos(&root, &version)?
     } else {
         return Err("dist supports Windows and macOS".into());
     };
@@ -197,21 +192,11 @@ fn build_windows(root: &Path, version: &str) -> Result<Build, String> {
 }
 
 /// periscope.app from platform/macos/bundle.sh.
-fn build_macos(root: &Path, version: &str, universal: bool) -> Result<Build, String> {
-    let mut cmd = Command::new(root.join("platform/macos/bundle.sh"));
-    if universal {
-        cmd.arg("--universal");
-    }
-    run(&mut cmd)?;
-    let arch = if universal {
-        "universal"
-    } else if std::env::consts::ARCH == "aarch64" {
-        "arm64"
-    } else {
-        "x86_64"
-    };
+/// Apple silicon only: periscope does not support Intel Macs.
+fn build_macos(root: &Path, version: &str) -> Result<Build, String> {
+    run(&mut Command::new(root.join("platform/macos/bundle.sh")))?;
     Ok(Build {
-        name: format!("periscope-{version}-macos-{arch}"),
+        name: format!("periscope-{version}-macos-arm64"),
         files: vec![(
             root.join("target/macos/periscope.app"),
             PathBuf::from("periscope.app"),

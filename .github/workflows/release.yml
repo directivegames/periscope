@@ -22,12 +22,35 @@
 # installs the service, a viewer takes a snapshot through it, and the
 # uninstaller must remove the service. The logs and pictures are kept as
 # smoke-* artifacts.
+#
+# Compiling the dependencies is most of each build, so runs on main save
+# them in a cache, one per Cargo.lock, and releases start from it. A tag
+# can only read caches made on main, never ones from pull requests or other
+# tags, so a release builds only on what main built.
 
 name: Release
 
 on:
   push:
     tags: ["v*"]
+    # On main, builds and smoke-tests packaging changes and saves the
+    # dependency cache that releases start from (tags ignore these paths).
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - .github/scripts/**
+      - platform/**
+      - xtask/**
+      - assets/icon/**
+      - crates/periscope-update/**
+      - crates/periscope-host/src/service/**
+      - crates/periscope-host/src/update.rs
+      - crates/periscope-viewer/src/update.rs
+      - Cargo.toml
+      - Cargo.lock
+  # Keeps that cache from expiring (GitHub drops caches unused for a week).
+  schedule:
+    - cron: "17 4 * * 1"
   workflow_dispatch:
   # Build and smoke-test (no release) pull requests that change packaging.
   pull_request:
@@ -79,8 +102,31 @@ jobs:
           # NASM makes OpenH264's software encoder faster.
           choco install nasm --yes --no-progress
           Add-Content $env:GITHUB_PATH "$env:ProgramFiles\NASM"
+      - name: Restore the dependency cache
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/dist/build
+            target/debug
+          key: release-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-${{ runner.os }}-
       - name: Build the installer
         run: cargo xtask dist
+      - name: Save the dependency cache
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/dist/build
+            target/debug
+          key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Smoke test (install with the service, snapshot, uninstall)
         shell: bash
         env:
@@ -169,11 +215,11 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Rust toolchain (Apple silicon + Intel)
+      - name: Rust toolchain (Apple silicon)
         run: |
           rustup update stable --no-self-update
           rustup default stable
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustup target add aarch64-apple-darwin
           rustc --version
       - name: Check the tag matches the version
         if: startsWith(github.ref, 'refs/tags/v')
@@ -207,13 +253,37 @@ jobs:
           identity=$(security find-identity -p codesigning "$keychain" | awk '/Periscope Self-Signed/ {print $2; exit}')
           test -n "$identity"
           echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+      - name: Restore the dependency cache
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/aarch64-apple-darwin
+            target/debug
+          key: release-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-${{ runner.os }}-
       - name: Build the disk image
-        run: cargo xtask dist --universal
+        run: cargo xtask dist
+      - name: Save the dependency cache
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/aarch64-apple-darwin
+            target/debug
+          key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Check the bundle
         run: |
           app=target/macos/periscope.app
-          lipo -archs "$app/Contents/MacOS/periscope"
-          lipo -archs "$app/Contents/MacOS/periscope-host"
+          # Apple silicon only.
+          test "$(lipo -archs "$app/Contents/MacOS/periscope")" = arm64
+          test "$(lipo -archs "$app/Contents/MacOS/periscope-host")" = arm64
           codesign --verify --strict --deep --verbose=2 "$app"
           codesign -d -r- "$app"
           codesign -d -r- "$app/Contents/MacOS/periscope-host"
@@ -308,7 +378,7 @@ jobs:
           ### Downloads
 
           - **Windows** (x64, Windows 10/11): `periscope-@VERSION@-windows-x64-setup.exe`: installs the viewer and the host into Program Files, and can run the host as a service.
-          - **macOS** (Apple silicon and Intel, macOS 12.3+): `periscope-@VERSION@-macos-universal.dmg`: open it and drag `periscope.app` to Applications. The viewer and the host are in `periscope.app/Contents/MacOS`.
+          - **macOS** (Apple silicon, macOS 12.3+): `periscope-@VERSION@-macos-arm64.dmg`: open it and drag `periscope.app` to Applications. The viewer and the host are in `periscope.app/Contents/MacOS`.
 
           Installed copies update themselves from here. The builds are not code-signed: Windows SmartScreen and macOS Gatekeeper warn on first start. `README.txt` (on the disk image, and in the install folder) explains how to open them anyway. `SHA256SUMS.txt` lists the checksums.
           EOF

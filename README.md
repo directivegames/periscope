@@ -12,7 +12,7 @@ A remote desktop for your local network, for Windows and macOS. Run the host on 
 Download the installer from the [latest release](https://github.com/directivegames/periscope/releases/latest):
 
 - **Windows 10 or 11** (x64): run `periscope-VERSION-windows-x64-setup.exe`. It installs the viewer (**Periscope** in the Start menu) and the host (**Periscope host**). On a computer you want to control, tick **Run the host as a service**: then the host starts with Windows and also shows the lock screen and UAC prompts.
-- **macOS 12.3 or later**: open `periscope-VERSION-macos-universal.dmg` and drag `periscope.app` to Applications.
+- **macOS 12.3 or later, on Apple silicon** (Intel Macs are not supported): open `periscope-VERSION-macos-arm64.dmg` and drag `periscope.app` to Applications.
 
 The builds are not code-signed, so SmartScreen and Gatekeeper warn the first time. The `README.txt` that comes with them says how to open them anyway.
 
