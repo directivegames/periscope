@@ -13,8 +13,8 @@
 # programs do not update to. Windows builds are not code-signed. The macOS
 # app is signed with Directive Games' Developer ID, from the
 # APPLE_CERTIFICATE (base64) and APPLE_CERTIFICATE_PASSWORD secrets, and
-# notarized with APPLE_ID and APPLE_APP_SPECIFIC_PASSWORD, the same secrets
-# genesys-monorepo has. macOS ties Screen Recording and Accessibility to the
+# notarized with APPLE_ID and APPLE_APP_SPECIFIC_PASSWORD, for the team in
+# APPLE_TEAM_ID: organization secrets, shared with genesys-monorepo. macOS ties Screen Recording and Accessibility to the
 # team, so they survive updates. A tag fails without the certificate; other
 # builds without it are signed ad hoc.
 #
@@ -79,8 +79,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Directive Games Limited's Apple team, which signs the macOS app.
-  APPLE_TEAM_ID: 63VNMJ4FJ2
 
 jobs:
   windows:
@@ -217,6 +215,10 @@ jobs:
   macos:
     name: macOS disk image
     runs-on: macos-latest
+    env:
+      # Directive Games Limited's Apple team, which signs the macOS app:
+      # an organization secret, with the certificate.
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
     steps:
       - uses: actions/checkout@v7
       - name: Rust toolchain (Apple silicon)
@@ -236,9 +238,9 @@ jobs:
           P12: ${{ secrets.APPLE_CERTIFICATE }}
           P12_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
-          if [ -z "$P12" ]; then
+          if [ -z "$P12" ] || [ -z "$APPLE_TEAM_ID" ]; then
             if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-              echo "::error::a release needs the APPLE_CERTIFICATE and APPLE_CERTIFICATE_PASSWORD secrets"
+              echo "::error::a release needs the APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD and APPLE_TEAM_ID secrets"
               exit 1
             fi
             echo "::warning::no signing certificate: the app is signed ad hoc"
@@ -255,7 +257,7 @@ jobs:
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
           rm "$RUNNER_TEMP/signing.p12"
           security find-identity -v -p codesigning "$keychain"
-          identity=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .*(${{ env.APPLE_TEAM_ID }})\)"/\1/p' | head -n 1)
+          identity=$(security find-identity -v -p codesigning "$keychain" | sed -n "s/.*\"\(Developer ID Application: .*($APPLE_TEAM_ID)\)\"/\1/p" | head -n 1)
           test -n "$identity"
           echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
       - name: Restore the dependency cache
