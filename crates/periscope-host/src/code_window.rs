@@ -16,10 +16,10 @@ pub struct CodeWindow {
 
 const TITLE: &str = "Periscope pairing code";
 
-/// What the window says.
-fn message(viewer: &str, code: &str) -> String {
+/// What the window says. `version` is the viewer's Periscope version.
+fn message(viewer: &str, version: &str, code: &str) -> String {
     format!(
-        "{viewer} wants to connect to this computer with Periscope.\n\n\
+        "{viewer} wants to connect to this computer with Periscope {version}.\n\n\
          Pairing code:  {}  {}\n\n\
          Type it in Periscope on that computer, or read it out to the person there. \
          This window closes when they are done.\n\n\
@@ -32,8 +32,8 @@ fn message(viewer: &str, code: &str) -> String {
 impl CodeWindow {
     /// Opens the window. A failure only means the code is not shown on
     /// screen, so it is printed rather than returned.
-    pub fn open(viewer: &str, code: &str) -> Self {
-        let text = message(viewer, code);
+    pub fn open(viewer: &str, version: &str, code: &str) -> Self {
+        let text = message(viewer, version, code);
         #[cfg(windows)]
         {
             CodeWindow {
@@ -158,7 +158,7 @@ mod tests {
 
     #[test]
     fn the_message_names_the_viewer_and_splits_the_code() {
-        let text = message("LAPTOP", "123456");
+        let text = message("LAPTOP", "0.3.0", "123456");
         assert!(text.starts_with("LAPTOP wants to connect"));
         assert!(text.contains("123  456"));
     }

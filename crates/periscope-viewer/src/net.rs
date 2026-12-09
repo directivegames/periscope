@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use periscope_core::identity::{Fingerprint, Identity};
+use periscope_core::keys;
 use periscope_core::pairing::{self, Pairing, Role};
 use periscope_core::trust::TrustStore;
 use periscope_core::video::{EncodedFrame, Reassembler};
@@ -38,7 +39,7 @@ pub enum Event {
 pub struct StartOptions {
     /// Decode on the CPU even where the GPU could.
     pub software: bool,
-    /// Share clipboard text with the host.
+    /// Share the clipboard with the host: text, images and files.
     pub clipboard: bool,
     /// Ask the host for Ctrl+Alt+Del once connected.
     pub ctrl_alt_del: bool,
@@ -51,6 +52,9 @@ pub struct Session {
     pub current: usize,
     /// The host's certificate fingerprint.
     pub host: Fingerprint,
+    /// The host's Periscope version, and its system (`windows`, `macos`).
+    pub host_version: String,
+    pub host_os: String,
     /// The newest decoded frame. The window takes it; frames it never took
     /// are simply replaced, so a slow window never falls behind.
     pub latest: Arc<Latest>,
@@ -64,12 +68,21 @@ pub struct Session {
 #[derive(Clone)]
 pub struct Stream {
     control: mpsc::UnboundedSender<ControlMessage>,
+    /// Swap Control and Command, between a Mac and another system.
+    swap_keys: bool,
     conn: quinn::Connection,
     endpoint: quinn::Endpoint,
 }
 
 impl Stream {
     pub fn send_input(&self, event: InputEvent) {
+        let event = match event {
+            InputEvent::Key { usage, pressed } if self.swap_keys => InputEvent::Key {
+                usage: keys::swap_control_and_command(usage),
+                pressed,
+            },
+            other => other,
+        };
         let _ = self.control.send(ControlMessage::Input(event));
     }
 
@@ -137,10 +150,12 @@ pub async fn connect(
     };
 
     match handshake(&conn, host_name, trust, ask_code).await {
-        Ok((screens, current, send, recv)) => Ok(Session {
-            screens,
-            current,
+        Ok((welcome, send, recv)) => Ok(Session {
+            screens: welcome.screens,
+            current: welcome.current,
             host: peer_fingerprint(&conn)?,
+            host_version: welcome.app_version,
+            host_os: welcome.os,
             latest: Arc::new(Latest::default()),
             conn,
             send,
@@ -155,14 +170,22 @@ pub async fn connect(
     }
 }
 
-/// From `Hello` to `Welcome`, pairing on the way if needed. Returns the
-/// host's screens, the one it shows first, and the control stream.
+/// What the host's `Welcome` said.
+struct Welcome {
+    screens: Vec<ScreenInfo>,
+    current: usize,
+    app_version: String,
+    os: String,
+}
+
+/// From `Hello` to `Welcome`, pairing on the way if needed. Returns what the
+/// host said, and the control stream.
 async fn handshake(
     conn: &quinn::Connection,
     host_name: &str,
     trust: Trust<'_>,
     ask_code: impl FnOnce() -> anyhow::Result<String>,
-) -> anyhow::Result<(Vec<ScreenInfo>, usize, quinn::SendStream, quinn::RecvStream)> {
+) -> anyhow::Result<(Welcome, quinn::SendStream, quinn::RecvStream)> {
     let host = peer_fingerprint(conn)?;
     let paired = trust.hosts.get(host).is_some();
     let (mut send, mut recv) = conn.open_bi().await?;
@@ -171,6 +194,7 @@ async fn handshake(
             protocol_version: PROTOCOL_VERSION,
             name: trust.name.to_string(),
             pair: !paired,
+            app_version: env!("CARGO_PKG_VERSION").into(),
         }
         .encode(),
     )
@@ -179,6 +203,10 @@ async fn handshake(
     let mut answer = read_message(&mut recv)
         .await
         .context("the host did not answer")?;
+    // Before anything else: a refusal says why, such as a version to update.
+    if let ControlMessage::Rejected { reason } = &answer {
+        bail!("the host refused: {reason}");
+    }
     if let ControlMessage::NeedPairing = answer {
         if paired {
             println!("{host_name} has forgotten this viewer, so the two must pair again.");
@@ -209,7 +237,21 @@ async fn handshake(
     }
 
     match answer {
-        ControlMessage::Welcome { screens, current } => Ok((screens, current as usize, send, recv)),
+        ControlMessage::Welcome {
+            screens,
+            current,
+            app_version,
+            os,
+        } => Ok((
+            Welcome {
+                screens,
+                current: current as usize,
+                app_version,
+                os,
+            },
+            send,
+            recv,
+        )),
         ControlMessage::Rejected { reason } => bail!("the host refused: {reason}"),
         other => bail!("expected Welcome, got {other:?}"),
     }
@@ -261,6 +303,7 @@ impl Session {
     ) -> Stream {
         let notify = Arc::new(notify);
         let (control, mut control_rx) = mpsc::unbounded_channel::<ControlMessage>();
+        let swap_keys = keys::swaps_control_and_command(keys::this_os(), &self.host_os);
         let Session {
             latest,
             conn,
@@ -285,9 +328,14 @@ impl Session {
 
         let clipboard = options.clipboard.then(|| {
             let control = control.clone();
-            crate::clipboard::spawn(move |text| {
-                let _ = control.send(ControlMessage::Clipboard { text });
-            })
+            periscope_clipboard::Sharing::start(
+                conn.clone(),
+                std::env::temp_dir().join("periscope-clipboard"),
+                true,
+                move |text| {
+                    let _ = control.send(ControlMessage::Clipboard { text });
+                },
+            )
         });
 
         // Control messages in, until the host goes away.
@@ -310,7 +358,7 @@ impl Session {
                         }
                         Ok(ControlMessage::Clipboard { text }) => {
                             if let Some(clipboard) = &clipboard {
-                                let _ = clipboard.send(text);
+                                clipboard.text_from_peer(text);
                             }
                         }
                         Ok(message) => break format!("unexpected message {message:?}"),
@@ -363,6 +411,7 @@ impl Session {
 
         Stream {
             control,
+            swap_keys,
             conn,
             endpoint,
         }

@@ -333,9 +333,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aeb9553e62312c8756a5979254fc6d7da8bbeb5986a1e17037fab932f7037917"
 dependencies = [
  "clipboard-win",
+ "image",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
@@ -5890,8 +5893,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "periscope-clipboard"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "image",
+ "objc2-app-kit 0.3.2",
+ "periscope-core",
+ "quinn",
+ "tempfile",
+ "tokio",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "periscope-core"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "rcgen",
@@ -5902,13 +5920,13 @@ dependencies = [
 
 [[package]]
 name = "periscope-host"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
- "arboard",
  "enigo",
  "mdns-sd",
  "openh264",
+ "periscope-clipboard",
  "periscope-core",
  "periscope-update",
  "quinn",
@@ -5922,7 +5940,7 @@ dependencies = [
 
 [[package]]
 name = "periscope-update"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "dunce",
@@ -5935,20 +5953,21 @@ dependencies = [
 
 [[package]]
 name = "periscope-viewer"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
- "arboard",
  "futures",
  "gpui-kit",
  "image",
  "mdns-sd",
  "openh264",
+ "periscope-clipboard",
  "periscope-core",
  "periscope-update",
  "pollster 0.4.0",
  "quinn",
  "rustls",
+ "serde_json",
  "tokio",
  "wgpu 31.0.1",
  "windows 0.62.2",
@@ -10077,7 +10096,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.2.4"
+version = "0.3.0"
 
 [[package]]
 name = "xxhash-rust"

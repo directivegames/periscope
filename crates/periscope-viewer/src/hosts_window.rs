@@ -24,7 +24,7 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::component::theme::{Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
@@ -50,12 +50,26 @@ pub const ASK_CODE: &str = "Pairing code, please";
 /// The line a session prints once it is through the handshake.
 pub const CONNECTED: &str = "Connected to ";
 
+/// The dark theme: GitHub Dark, the same colours as grit's.
+const THEMES: &str = include_str!("../resources/themes.json");
+const DARK_THEME: &str = "GitHub Dark";
+
+/// Makes GitHub Dark the dark theme.
+fn load_dark_theme(cx: &mut App) {
+    // The file ships inside periscope; a test checks that it parses.
+    let _ = ThemeRegistry::global_mut(cx).load_themes_from_str(THEMES);
+    if let Some(dark) = ThemeRegistry::global(cx).themes().get(DARK_THEME).cloned() {
+        Theme::global_mut(cx).dark_theme = dark;
+    }
+}
+
 /// Opens the window and runs until it closes.
 pub fn run(dir: PathBuf, name: String, fingerprint: String) {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            load_dark_theme(cx);
             let bounds = Bounds::centered(None, size(px(1000.), px(720.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1101,16 +1115,22 @@ impl HostsWindow {
         if entry.service {
             facts.push("Runs as a service".into());
         }
+        if let Some(version) = &entry.app_version {
+            facts.push(format!("Periscope {version}"));
+        }
         let target = entry.addr.map(|addr| Target {
             name: entry.name.clone(),
             addr: addr.to_string(),
         });
-        let can_connect = entry.status == Status::Online && session.is_none() && target.is_some();
-        let why = match (session, entry.status) {
+        let can_connect = entry.status == Status::Online
+            && session.is_none()
+            && target.is_some()
+            && entry.mismatch.is_none();
+        let why: Option<SharedString> = match (session, entry.status) {
             (Some(_), _) => None,
-            (None, Status::InUse) => Some("Another viewer is connected"),
-            (None, Status::Offline) => Some("Not on the network"),
-            _ => None,
+            (None, Status::InUse) => Some("Another viewer is connected".into()),
+            (None, Status::Offline) => Some("Not on the network".into()),
+            _ => entry.mismatch.clone().map(Into::into),
         };
         let forget_entry = entry.clone();
         card(&theme)
@@ -1147,6 +1167,9 @@ impl HostsWindow {
                         .child(facts.join("  ·  ")),
                 )
             })
+            .when_some(entry.mismatch.clone(), |el, mismatch| {
+                el.child(div().text_sm().text_color(theme.warning).child(mismatch))
+            })
             .child(
                 h_flex()
                     .gap_2()
@@ -1182,42 +1205,61 @@ impl HostsWindow {
             addr: addr.to_string(),
         });
         let busy = entry.status == Status::InUse;
-        card(&theme).child(
-            h_flex()
-                .gap_3()
-                .child(os_icon(entry.os.as_deref(), &theme))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .truncate()
-                                .child(entry.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .truncate()
-                                .child(subtitle(entry)),
-                        ),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("pair-{ix}")))
-                        .label("Pair")
-                        .outline()
-                        .loading(session.is_some())
-                        .disabled(session.is_some() || busy || target.is_none())
-                        .when(busy, |b| b.tooltip("Another viewer is connected"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(target) = target.clone() {
-                                this.connect(target, window, cx);
-                            }
-                        })),
-                ),
-        )
+        let why: Option<SharedString> = if busy {
+            Some("Another viewer is connected".into())
+        } else {
+            entry.mismatch.clone().map(Into::into)
+        };
+        let note = match (&entry.mismatch, &entry.app_version) {
+            (Some(mismatch), _) => Some((mismatch.clone(), theme.warning)),
+            (None, Some(version)) => Some((format!("Periscope {version}"), theme.muted_foreground)),
+            (None, None) => None,
+        };
+        card(&theme)
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(os_icon(entry.os.as_deref(), &theme))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(entry.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(subtitle(entry)),
+                            ),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("pair-{ix}")))
+                            .label("Pair")
+                            .outline()
+                            .loading(session.is_some())
+                            .disabled(
+                                session.is_some()
+                                    || busy
+                                    || target.is_none()
+                                    || entry.mismatch.is_some(),
+                            )
+                            .when_some(why, |b, why| b.tooltip(why))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(target) = target.clone() {
+                                    this.connect(target, window, cx);
+                                }
+                            })),
+                    ),
+            )
+            .when_some(note, |el, (note, color)| {
+                el.child(div().text_sm().text_color(color).child(note))
+            })
     }
 }
 
@@ -1315,7 +1357,15 @@ fn empty_note(text: &'static str, theme: &gpui_kit::component::Theme) -> AnyElem
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's glob brings a `test` attribute of its own.
-    use super::ThemeChoice;
+    use super::{DARK_THEME, THEMES, ThemeChoice};
+    use gpui_kit::component::theme::{ThemeMode, ThemeSet};
+
+    #[test]
+    fn the_dark_theme_parses_and_is_dark() {
+        let set: ThemeSet = serde_json::from_str(THEMES).unwrap();
+        let dark = set.themes.iter().find(|t| t.name == DARK_THEME).unwrap();
+        assert_eq!(dark.mode, ThemeMode::Dark);
+    }
 
     #[test]
     fn the_theme_choice_is_read_back_and_goes_round() {

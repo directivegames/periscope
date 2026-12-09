@@ -73,16 +73,23 @@ pub struct CursorImage {
 pub enum ControlMessage {
     /// The viewer's first message. `pair` asks to pair even if the host
     /// already trusts this viewer, because the viewer does not trust the host.
+    /// `app_version` is the viewer's Periscope version. It comes last and
+    /// may be missing, so a host can still read an older viewer's `Hello`
+    /// and say which of the two to update.
     Hello {
         protocol_version: u32,
         name: String,
         pair: bool,
+        app_version: String,
     },
     /// The host accepted the viewer and is about to send video of
-    /// `screens[current]`.
+    /// `screens[current]`. `os` is `windows` or `macos`, for the keys the
+    /// viewer swaps between the two.
     Welcome {
         screens: Vec<ScreenInfo>,
         current: u32,
+        app_version: String,
+        os: String,
     },
     /// The host's answer to `Hello` when the two must pair first. The viewer
     /// goes on with `Pake`. See [`crate::pairing`].
@@ -135,13 +142,20 @@ impl ControlMessage {
                 protocol_version,
                 name,
                 pair,
+                app_version,
             } => {
                 out.push(0);
                 out.extend_from_slice(&protocol_version.to_le_bytes());
                 put_str(&mut out, name);
                 out.push(*pair as u8);
+                put_str(&mut out, app_version);
             }
-            ControlMessage::Welcome { screens, current } => {
+            ControlMessage::Welcome {
+                screens,
+                current,
+                app_version,
+                os,
+            } => {
                 out.push(1);
                 out.extend_from_slice(&(screens.len() as u32).to_le_bytes());
                 for screen in screens {
@@ -151,6 +165,8 @@ impl ControlMessage {
                     out.push(screen.primary as u8);
                 }
                 out.extend_from_slice(&current.to_le_bytes());
+                put_str(&mut out, app_version);
+                put_str(&mut out, os);
             }
             ControlMessage::Rejected { reason } => {
                 out.push(2);
@@ -211,6 +227,12 @@ impl ControlMessage {
                 protocol_version: r.u32()?,
                 name: r.string()?,
                 pair: r.bool()?,
+                // Viewers before protocol 5 do not send it.
+                app_version: if r.0.is_empty() {
+                    String::new()
+                } else {
+                    r.string()?
+                },
             },
             1 => {
                 let count = r.u32()?;
@@ -230,7 +252,12 @@ impl ControlMessage {
                     (current as usize) < screens.len(),
                     "the current screen {current} is not in the list"
                 );
-                ControlMessage::Welcome { screens, current }
+                ControlMessage::Welcome {
+                    screens,
+                    current,
+                    app_version: r.string()?,
+                    os: r.string()?,
+                }
             }
             2 => ControlMessage::Rejected {
                 reason: r.string()?,
@@ -422,6 +449,7 @@ mod tests {
             protocol_version: 2,
             name: "laptop".into(),
             pair: true,
+            app_version: "0.3.0".into(),
         });
         round_trip(ControlMessage::NeedPairing);
         round_trip(ControlMessage::Pake(vec![1, 2, 3]));
@@ -442,6 +470,8 @@ mod tests {
                 },
             ],
             current: 1,
+            app_version: "0.3.0".into(),
+            os: "macos".into(),
         });
         round_trip(ControlMessage::SelectScreen { index: 1 });
         round_trip(ControlMessage::ScreenChanged {
@@ -487,6 +517,25 @@ mod tests {
     }
 
     #[test]
+    fn a_hello_from_an_older_viewer_reads_with_no_app_version() {
+        // Protocol 4's Hello: no app version at the end.
+        let mut old = vec![0];
+        old.extend_from_slice(&4u32.to_le_bytes());
+        old.extend_from_slice(&6u32.to_le_bytes());
+        old.extend_from_slice(b"laptop");
+        old.push(0);
+        assert_eq!(
+            ControlMessage::decode(&old).unwrap(),
+            ControlMessage::Hello {
+                protocol_version: 4,
+                name: "laptop".into(),
+                pair: false,
+                app_version: String::new(),
+            }
+        );
+    }
+
+    #[test]
     fn cut_short_or_padded_messages_are_errors() {
         let bytes = ControlMessage::SelectScreen { index: 7 }.encode();
         assert!(ControlMessage::decode(&bytes[4..bytes.len() - 1]).is_err());
@@ -501,6 +550,8 @@ mod tests {
         let bytes = ControlMessage::Welcome {
             screens: vec![],
             current: 0,
+            app_version: String::new(),
+            os: String::new(),
         }
         .encode();
         assert!(ControlMessage::decode(&bytes[4..]).is_err());

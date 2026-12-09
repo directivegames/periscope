@@ -11,7 +11,6 @@
 
 mod announce;
 mod capture;
-mod clipboard;
 mod code_window;
 mod cursor;
 mod desktop;
@@ -131,7 +130,9 @@ fn parse_args() -> anyhow::Result<Options> {
                 );
                 println!("                  (default: full size on the GPU, 1920 in software)");
                 println!("--software        capture and encode on the CPU, even if the GPU can");
-                println!("--no-clipboard    do not share clipboard text with the viewer");
+                println!(
+                    "--no-clipboard    do not share the clipboard (text, images, files) with the viewer"
+                );
                 println!(
                     "--no-update       do not look for new releases; the service installs them"
                 );
@@ -294,7 +295,7 @@ async fn run() -> anyhow::Result<()> {
     }
     host.show_code("Pairing code for new viewers");
     if options.view_only {
-        println!("View only: input and clipboard text from the viewer are ignored.");
+        println!("View only: input and copies from the viewer are ignored.");
     }
 
     // The service's host installs a new release itself, keeping it in its
@@ -469,6 +470,8 @@ async fn serve(
     let welcome = ControlMessage::Welcome {
         screens: screens.iter().map(|s| s.info.clone()).collect(),
         current: current as u32,
+        app_version: env!("CARGO_PKG_VERSION").into(),
+        os: periscope_core::keys::this_os().into(),
     };
     send.write_all(&welcome.encode()).await?;
 
@@ -497,9 +500,15 @@ async fn serve(
     let cursor = cursor::spawn(rect.clone(), out.clone(), stop_cursor.clone());
     let clipboard = options.clipboard.then(|| {
         let out = out.clone();
-        clipboard::spawn(move |text| {
-            let _ = out.send(ControlMessage::Clipboard { text });
-        })
+        // A host that is only viewed takes nothing from the viewer.
+        periscope_clipboard::Sharing::start(
+            conn.clone(),
+            clipboard_folder(options),
+            !options.view_only,
+            move |text| {
+                let _ = out.send(ControlMessage::Clipboard { text });
+            },
+        )
     });
 
     let result = loop {
@@ -537,10 +546,8 @@ async fn serve(
                 println!("Showing screen {}", screens[index].info.name);
             }
             Ok(ControlMessage::Clipboard { text }) => {
-                if !options.view_only
-                    && let Some(clipboard) = &clipboard
-                {
-                    let _ = clipboard.send(text);
+                if let Some(clipboard) = &clipboard {
+                    clipboard.text_from_peer(text);
                 }
             }
             Ok(ControlMessage::SecureAttention) => {
@@ -628,29 +635,33 @@ async fn handshake(
 ) -> anyhow::Result<(quinn::SendStream, quinn::RecvStream)> {
     let viewer = peer_fingerprint(conn)?;
     let (mut send, mut recv) = conn.accept_bi().await?;
-    let (name, pair) = match read_message(&mut recv).await? {
+    let (name, pair, version) = match read_message(&mut recv).await? {
         ControlMessage::Hello {
             protocol_version,
             name,
             pair,
+            app_version,
         } => {
             if protocol_version != PROTOCOL_VERSION {
-                let reason = format!(
-                    "the host speaks protocol {PROTOCOL_VERSION}, the viewer {protocol_version}"
-                );
+                let reason = mismatch(protocol_version, &app_version);
                 return Err(refuse(conn, &mut send, reason).await);
             }
-            (name, pair)
+            (name, pair, app_version)
         }
         other => bail!("expected Hello, got {other:?}"),
     };
+    // As people see it: "laptop (Periscope 0.3.0)".
+    let name_and_version = format!("{name} (Periscope {version})");
 
     if pair || host.trusted.get(viewer).is_none() {
         send.write_all(&ControlMessage::NeedPairing.encode())
             .await?;
-        println!("{name} asks to pair. Pairing code: {}", host.code);
+        println!(
+            "{name_and_version} asks to pair. Pairing code: {}",
+            host.code
+        );
         // Open while the person at the viewer types the code.
-        let window = code_window::CodeWindow::open(&name, &host.code);
+        let window = code_window::CodeWindow::open(&name, &version, &host.code);
         let paired = pair_with(host, viewer, &mut send, &mut recv).await;
         drop(window);
         if let Err(err) = paired {
@@ -666,11 +677,48 @@ async fn handshake(
         }
         host.failed_pairings = 0;
         host.trusted.add(viewer, &name)?;
-        println!("Paired with {name} ({})", viewer.short());
+        println!(
+            "Paired with {name_and_version}, fingerprint {}",
+            viewer.short()
+        );
     } else {
-        println!("{name} is paired ({})", viewer.short());
+        println!(
+            "{name_and_version} is paired, fingerprint {}",
+            viewer.short()
+        );
     }
     Ok((send, recv))
+}
+
+/// Why a viewer on another protocol is refused, naming which side to update.
+fn mismatch(protocol: u32, viewer_version: &str) -> String {
+    let ours = env!("CARGO_PKG_VERSION");
+    let viewer = if viewer_version.is_empty() {
+        "an older Periscope".to_string()
+    } else {
+        format!("Periscope {viewer_version}")
+    };
+    let update = if protocol < PROTOCOL_VERSION {
+        "Update the viewer"
+    } else {
+        "Update this host"
+    };
+    format!(
+        "this host has Periscope {ours} and the viewer has {viewer}, which cannot work together. {update}."
+    )
+}
+
+/// Where copies of files from the viewer go, ready to paste. The service
+/// runs as SYSTEM, whose temp folder the person at the screen cannot open.
+fn clipboard_folder(options: &Options) -> std::path::PathBuf {
+    if options.service_helper {
+        std::env::var_os("ProgramData")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"))
+            .join("periscope-clipboard")
+    } else {
+        std::env::temp_dir().join("periscope-clipboard")
+    }
 }
 
 /// Runs the host's side of pairing. Fails if the code is wrong or someone

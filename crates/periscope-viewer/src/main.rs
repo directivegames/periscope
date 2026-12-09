@@ -5,13 +5,12 @@
 //! when the list starts a session, it connects over QUIC,
 //! pairs with it the first time using the code the host shows, decodes the
 //! H.264 stream and draws it in a window with the host's pointer, sends
-//! mouse and keyboard input back, and shares clipboard text.
+//! mouse and keyboard input back, and shares the clipboard.
 
 // A release build has no console window; command-line use attaches to the
 // one it was started from.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod clipboard;
 mod decode;
 mod demo;
 mod discover;
@@ -133,7 +132,9 @@ fn parse_args() -> anyhow::Result<Options> {
                 );
                 println!("                in the window, Ctrl+Alt+Shift+1 to 9 switch screens");
                 println!("--software      decode on the CPU, even if the GPU can");
-                println!("--no-clipboard  do not share clipboard text with the host");
+                println!(
+                    "--no-clipboard  do not share the clipboard (text, images, files) with the host"
+                );
                 println!("--ctrl-alt-del  press Ctrl+Alt+Del on the host once connected");
                 println!("                in the window, Ctrl+Alt+End does it");
                 println!("--forget-hosts  unpair every host, then quit");
@@ -251,6 +252,17 @@ fn run() -> anyhow::Result<()> {
     }))?;
     // The host list waits for this line.
     println!("{}{name}", hosts_window::CONNECTED);
+    println!(
+        "{name} has Periscope {} on {}.",
+        session.host_version,
+        periscope_core::hosts::os_label(&session.host_os)
+    );
+    if periscope_core::keys::swaps_control_and_command(
+        periscope_core::keys::this_os(),
+        &session.host_os,
+    ) {
+        println!("Control and Command are swapped, so shortcuts such as copy stay the same.");
+    }
     remember(&dir, addr, &session);
     for (i, screen) in session.screens.iter().enumerate() {
         println!(

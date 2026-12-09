@@ -29,6 +29,9 @@ pub mod txt {
     pub const SERVICE: &str = "service";
     /// `1` while a viewer is connected. A host serves one at a time.
     pub const BUSY: &str = "busy";
+    /// The host's Periscope version, such as `0.3.0`. Hosts before it
+    /// announce only the protocol.
+    pub const APP: &str = "app";
 }
 
 /// A host seen on the network.
@@ -41,6 +44,10 @@ pub struct Seen {
     pub screens: Option<u32>,
     pub service: bool,
     pub busy: bool,
+    /// The protocol it speaks.
+    pub protocol: Option<u32>,
+    /// Its Periscope version.
+    pub app_version: Option<String>,
 }
 
 impl Seen {
@@ -59,6 +66,28 @@ impl Seen {
             screens: property(txt::SCREENS).and_then(|n| n.parse().ok()),
             service: property(txt::SERVICE).as_deref() == Some("1"),
             busy: property(txt::BUSY).as_deref() == Some("1"),
+            protocol: property(txt::VERSION).and_then(|v| v.parse().ok()),
+            app_version: property(txt::APP).filter(|v| !v.is_empty()),
+        }
+    }
+
+    /// Why this viewer cannot connect to it, when the two speak different
+    /// protocols.
+    pub fn mismatch(&self) -> Option<String> {
+        let protocol = self.protocol?;
+        let version = self
+            .app_version
+            .as_deref()
+            .map(|v| format!(" ({v})"))
+            .unwrap_or_default();
+        match protocol.cmp(&crate::PROTOCOL_VERSION) {
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Less => Some(format!(
+                "Has an older Periscope{version}. Update it to connect."
+            )),
+            std::cmp::Ordering::Greater => Some(format!(
+                "Has a newer Periscope{version}. Update this viewer to connect."
+            )),
         }
     }
 }
@@ -172,6 +201,10 @@ pub struct Entry {
     pub status: Status,
     /// When this viewer last connected to it, in seconds since 1970.
     pub used: Option<u64>,
+    /// Its Periscope version, while it is seen.
+    pub app_version: Option<String>,
+    /// Why this viewer cannot connect to it (see [`Seen::mismatch`]).
+    pub mismatch: Option<String>,
 }
 
 /// The window's two lists.
@@ -232,6 +265,8 @@ pub fn host_list(
                         Status::Online
                     },
                     used: recent.map(|r| r.used),
+                    app_version: s.app_version.clone(),
+                    mismatch: s.mismatch(),
                 },
                 None => Entry {
                     name: peer.name.clone(),
@@ -242,6 +277,8 @@ pub fn host_list(
                     service: false,
                     status: Status::Offline,
                     used: recent.map(|r| r.used),
+                    app_version: None,
+                    mismatch: None,
                 },
             }
         })
@@ -273,6 +310,8 @@ pub fn host_list(
                 Status::Online
             },
             used: None,
+            app_version: s.app_version.clone(),
+            mismatch: s.mismatch(),
         })
         .filter(|e| matches(e))
         .collect();
@@ -370,7 +409,30 @@ mod tests {
             screens: Some(2),
             service: false,
             busy: false,
+            protocol: Some(crate::PROTOCOL_VERSION),
+            app_version: Some("0.3.0".into()),
         }
+    }
+
+    #[test]
+    fn a_host_on_another_protocol_says_which_side_to_update() {
+        let mut host = seen("pc", 1, None);
+        assert_eq!(host.mismatch(), None);
+        host.protocol = Some(crate::PROTOCOL_VERSION - 1);
+        host.app_version = Some("0.2.4".into());
+        assert_eq!(
+            host.mismatch().as_deref(),
+            Some("Has an older Periscope (0.2.4). Update it to connect.")
+        );
+        host.protocol = Some(crate::PROTOCOL_VERSION + 1);
+        host.app_version = None;
+        assert_eq!(
+            host.mismatch().as_deref(),
+            Some("Has a newer Periscope. Update this viewer to connect.")
+        );
+        // A host that does not say is given the benefit of the doubt.
+        host.protocol = None;
+        assert_eq!(host.mismatch(), None);
     }
 
     fn peer(n: u8, name: &str) -> Peer {

@@ -16,17 +16,17 @@ Both ask for the pairing code in the terminal when needed.
 - `--snapshot FILE.png`: save the first frame, with the host's pointer drawn on it, and quit, with no window.
 - `--every SECONDS`: with `--snapshot`, keep the connection open and save `FILE-1.png`, `FILE-2.png` and so on this often, until the host goes away.
 - `--software`: decode on the CPU even if the GPU could.
-- `--no-clipboard`: do not share clipboard text with the host.
+- `--no-clipboard`: do not share the clipboard (text, pictures and files) with the host.
 - `--ctrl-alt-del`: press Ctrl+Alt+Del on the host once connected.
 - `--forget-hosts`: unpair every host, then quit.
 - `--update`: install the latest release, if newer, then quit. `--version` prints the version.
 
 ## Host
 
-- `--view-only`: show the screen but ignore the viewer's mouse, keyboard and clipboard text.
+- `--view-only`: show the screen but ignore the viewer's mouse, keyboard and copies.
 - `--max-width PIXELS`: shrink the screen to at most this width before encoding. By default it is sent at full size on Windows with a hardware encoder, and at most 1920 wide in software.
 - `--software`: capture and encode on the CPU even if the GPU could. Slower; for comparing, or if the GPU path misbehaves.
-- `--no-clipboard`: do not share clipboard text with the viewer.
+- `--no-clipboard`: do not share the clipboard (text, pictures and files) with the viewer.
 - `--no-update`: do not look for new releases.
 - `--port PORT`: listen on another UDP port. The default is 47800.
 - `--name NAME`: the name viewers list. The default is the computer's name.
@@ -58,3 +58,7 @@ periscope-host service install
 ## Pairings
 
 Each computer keeps its certificate and its paired peers in `%APPDATA%\periscope` on Windows and `~/Library/Application Support/periscope` on macOS: `trusted-hosts.txt` on a viewer, `trusted-viewers.txt` on a host, one peer per line. Deleting a line unpairs that peer. The viewer also keeps `recent-hosts.txt`, for the list's "Used today" and the address of a host that is offline.
+
+## Copied files
+
+Files copied on the other computer arrive in a folder named `periscope-clipboard` in the temp folder, and the clipboard points at them there, ready to paste. On a host that runs as the Windows service, the folder is `%ProgramData%\periscope-clipboard`, so that the person at the screen can paste from it. Each new session empties it, and only the last two copies are kept.

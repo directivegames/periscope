@@ -7,10 +7,10 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-arboard.workspace = true
 enigo.workspace = true
 mdns-sd.workspace = true
 openh264.workspace = true
+periscope-clipboard.workspace = true
 periscope-core.workspace = true
 periscope-update.workspace = true
 quinn.workspace = true

@@ -2,6 +2,15 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## 0.3.0 (2026-12-09)
+
+- The dark theme uses GitHub Dark's colours, as grit does.
+- Copy and paste pictures and files between the two computers, not only text. Files are sent when you copy them, up to 512 MB at a time.
+- Between a Mac and Windows, Ctrl and Command are swapped, so Ctrl+C on Windows is Command+C on the Mac and the other way round.
+- The host list shows each host's Periscope version. When the two computers cannot work together, the card says which one to update, and the host's refusal says so too.
+- The host's pairing window and log name the viewer's Periscope version.
+- This version cannot connect to 0.2.4 and older: update both computers.
+
 ## 0.2.4 (2026-12-09)
 
 - The viewer updates as grit does: Update downloads the new version, and Restart to update installs it and opens Periscope again. This works with the service installed too; the viewer no longer leaves the update to the service, and no longer installs when you close it.

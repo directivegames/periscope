@@ -60,6 +60,8 @@ pub fn prepare(dir: &Path) -> anyhow::Result<Vec<Seen>> {
         screens: Some(screens),
         service: false,
         busy: false,
+        protocol: Some(periscope_core::PROTOCOL_VERSION),
+        app_version: Some(env!("CARGO_PKG_VERSION").into()),
     };
     Ok(vec![
         Seen {

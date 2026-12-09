@@ -67,6 +67,7 @@ impl Announcer {
             self.port,
             &[
                 (txt::VERSION, PROTOCOL_VERSION.to_string().as_str()),
+                (txt::APP, env!("CARGO_PKG_VERSION")),
                 (txt::FINGERPRINT, self.fingerprint.to_hex().as_str()),
                 (txt::OS, os),
                 (txt::SCREENS, self.screens.to_string().as_str()),

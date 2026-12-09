@@ -22,7 +22,7 @@ The builds are not code-signed, so SmartScreen and Gatekeeper warn the first tim
 2. On the computer you sit at, open Periscope. It lists the hosts on your network.
 3. The first time, click **Pair**. The host shows a six-digit code on its screen; type it in the viewer. After that the two remember each other, and **Connect** is enough.
 
-The list shows each paired host as online, in use by another viewer, or offline, with its screens and when you last used it. **Forget** unpairs a host. The sun and moon button in the header picks a light or dark look, or follows the system. To reach a host that is not listed, such as one on another network, type its address in the search box and press Enter.
+The list shows each paired host as online, in use by another viewer, or offline, with its screens, its Periscope version and when you last used it. If the two computers have versions that cannot work together, the host's card says which one to update. **Forget** unpairs a host. The sun and moon button in the header picks a light or dark look, or follows the system. To reach a host that is not listed, such as one on another network, type its address in the search box and press Enter.
 
 A paired host that asks for a code again is a warning sign: someone may be pretending to be it, unless it was reinstalled.
 
@@ -30,7 +30,8 @@ In a session:
 
 - **Ctrl+Alt+Shift+1** to **9** switch between the host's screens.
 - **Ctrl+Alt+End** presses Ctrl+Alt+Del on the host (Windows, with the service).
-- Text you copy on one computer can be pasted on the other.
+- Text, pictures and files you copy on one computer can be pasted on the other. Files are sent as soon as you copy them, so a big one takes a moment to arrive before it can be pasted.
+- Between a Mac and Windows, Ctrl and Command are swapped, so shortcuts stay where your fingers expect them: Ctrl+C on a Windows viewer is Command+C on the Mac, and Command+C on a Mac viewer is Ctrl+C on Windows.
 
 ## Updates
 
@@ -39,7 +40,8 @@ Installed copies update themselves from GitHub releases. The Windows service ins
 ## Limits
 
 - On Windows the screen is captured and encoded on the GPU, and a 4K screen runs at 60 frames per second. Without a hardware encoder, and on macOS for now, video is encoded in software: about 30 frames per second at 1920x1080.
-- One host screen at a time, and clipboard text only, up to 1 MB.
+- One host screen at a time.
+- Copying shares text up to 1 MB, pictures up to 64 MB, and up to 512 MB of files at a time. Bigger copies stay on their own computer.
 - On Windows without the service, input does not reach the lock screen, UAC prompts or windows running as administrator.
 - macOS: the host does not send its pointer yet, and does not run at the login window or start by itself.
 

@@ -130,6 +130,38 @@ pub fn lookup(usage: u16) -> Option<&'static KeyCodes> {
     KEYS.iter().find(|key| key.usage == usage)
 }
 
+/// The system this was built for, as hosts announce it: `windows`,
+/// `macos` or `linux`.
+pub fn this_os() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+/// Whether the viewer swaps Control and the Windows or Command key: when one
+/// side is a Mac and the other is not. Then Ctrl+C on a Windows viewer is
+/// Command+C on a Mac host, and Command+C on a Mac viewer is Ctrl+C on a
+/// Windows host.
+pub fn swaps_control_and_command(viewer_os: &str, host_os: &str) -> bool {
+    (viewer_os == "macos") != (host_os == "macos")
+}
+
+/// Control as the Windows or Command key and the other way round, left and
+/// right; any other key as it is.
+pub fn swap_control_and_command(usage: u16) -> u16 {
+    match usage {
+        0xE0 => 0xE3,
+        0xE3 => 0xE0,
+        0xE4 => 0xE7,
+        0xE7 => 0xE4,
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +186,22 @@ mod tests {
         assert_eq!(lookup(0x04).unwrap().windows_vk, u16::from(b'A'));
         assert_eq!(lookup(0x1D).unwrap().windows_vk, u16::from(b'Z'));
         assert!(lookup(0xFFFF).is_none());
+    }
+
+    #[test]
+    fn control_and_command_swap_only_between_a_mac_and_another_system() {
+        assert!(swaps_control_and_command("macos", "windows"));
+        assert!(swaps_control_and_command("windows", "macos"));
+        assert!(!swaps_control_and_command("windows", "windows"));
+        assert!(!swaps_control_and_command("macos", "macos"));
+        // Left Control and left Command, right Control and right Command.
+        assert_eq!(swap_control_and_command(0xE0), 0xE3);
+        assert_eq!(swap_control_and_command(0xE3), 0xE0);
+        assert_eq!(swap_control_and_command(0xE4), 0xE7);
+        assert_eq!(swap_control_and_command(0xE7), 0xE4);
+        // C stays C, and Shift and Alt stay where they are.
+        assert_eq!(swap_control_and_command(0x06), 0x06);
+        assert_eq!(swap_control_and_command(0xE1), 0xE1);
+        assert_eq!(swap_control_and_command(0xE2), 0xE2);
     }
 }
