@@ -2,7 +2,7 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
-## Unreleased
+## 0.4.4 (2026-12-09)
 
 - The Mac app is signed with Directive Games' Developer ID and notarized by Apple, so it opens without a warning. macOS sees it as signed by someone new, so allow Periscope once more in Privacy & Security > Screen Recording and Accessibility after this update; later updates keep it.
 - A Mac host sends its screen at full resolution, encoded by the Mac's video hardware. It used to send half the resolution, encoded on the CPU.
