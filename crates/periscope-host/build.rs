@@ -6,6 +6,9 @@ fn main() -> std::io::Result<()> {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         winresource::WindowsResource::new()
             .set_icon(icon)
+            // What Task Manager and the file's properties call it.
+            .set("FileDescription", "Periscope host")
+            .set("ProductName", "Periscope")
             .compile()?;
     }
     Ok(())

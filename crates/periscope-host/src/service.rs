@@ -66,7 +66,7 @@ use windows::Win32::System::Threading::{
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 const NAME: &str = "periscope";
-const DISPLAY_NAME: &str = "periscope host";
+const DISPLAY_NAME: &str = "Periscope host";
 const FIREWALL_RULE: &str = "periscope host";
 /// The standard `DELETE` access right, which the service APIs take as a u32.
 const DELETE: u32 = 0x0001_0000;

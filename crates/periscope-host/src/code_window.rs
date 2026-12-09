@@ -14,14 +14,14 @@ pub struct CodeWindow {
     dialog: Option<std::process::Child>,
 }
 
-const TITLE: &str = "periscope pairing code";
+const TITLE: &str = "Periscope pairing code";
 
 /// What the window says.
 fn message(viewer: &str, code: &str) -> String {
     format!(
-        "{viewer} wants to connect to this computer with periscope.\n\n\
+        "{viewer} wants to connect to this computer with Periscope.\n\n\
          Pairing code:  {}  {}\n\n\
-         Type it in periscope on that computer, or read it out to the person there. \
+         Type it in Periscope on that computer, or read it out to the person there. \
          This window closes when they are done.\n\n\
          If you did not expect this, ignore it: without the code nobody can connect.",
         &code[..3.min(code.len())],

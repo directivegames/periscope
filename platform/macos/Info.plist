@@ -14,9 +14,9 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>periscope</string>
+	<string>Periscope</string>
 	<key>CFBundleDisplayName</key>
-	<string>periscope</string>
+	<string>Periscope</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

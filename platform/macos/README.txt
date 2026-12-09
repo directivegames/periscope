@@ -1,4 +1,4 @@
-periscope @VERSION@ for macOS
+Periscope @VERSION@ for macOS
 
 A remote desktop for your local network. Run periscope-host on the Mac to
 control and periscope on the machine you sit at. Needs macOS 12.3 or
@@ -17,8 +17,8 @@ Getting started
    the network. Pair asks for the code the first time; after that,
    Connect.
 
-periscope updates itself from GitHub releases: the viewer installs a new
-version when one is out, and it is used the next time you start it.
+Periscope updates itself from GitHub releases: in the viewer, Update
+downloads a new version, and Restart to update opens it.
 "periscope --update" or "periscope-host --update" does it at once.
 
 The builds are not signed with a Developer ID or notarized, so macOS

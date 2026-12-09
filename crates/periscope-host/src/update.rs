@@ -45,20 +45,24 @@ fn run(install: bool, downloads: &Path, ready: &UnboundedSender<Ready>) {
             Ok(Some(release)) if told.as_ref() != Some(&release.version) => {
                 let version = release.version.to_string();
                 match (&target, install) {
-                    (Ok(target), true) => match download_and_install(&release, target, downloads) {
-                        Ok(()) => {
-                            println!(
-                                "Downloaded periscope {version}. It installs when no viewer is connected."
-                            );
-                            let _ = ready.send(Ready {
-                                version,
-                                downloads: downloads.to_path_buf(),
-                            });
-                            return;
+                    (Ok(target), true) => {
+                        match download_and_install(&release, target, downloads, |_, _| {}) {
+                            Ok(()) => {
+                                println!(
+                                    "Downloaded periscope {version}. It installs when no viewer is connected."
+                                );
+                                let _ = ready.send(Ready {
+                                    version,
+                                    downloads: downloads.to_path_buf(),
+                                });
+                                return;
+                            }
+                            // Tried again at the next check.
+                            Err(err) => {
+                                eprintln!("could not download periscope {version}: {err:#}")
+                            }
                         }
-                        // Tried again at the next check.
-                        Err(err) => eprintln!("could not download periscope {version}: {err:#}"),
-                    },
+                    }
                     (Ok(_), false) => {
                         println!(
                             "periscope {version} is out: {}. `periscope-host --update` installs it.",

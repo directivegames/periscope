@@ -113,9 +113,9 @@ impl App {
 
     fn title(&self) -> String {
         match self.screens.len() {
-            0 | 1 => format!("{} - periscope", self.name),
+            0 | 1 => format!("{} - Periscope", self.name),
             n => format!(
-                "{} - screen {} of {n} - periscope",
+                "{} - screen {} of {n} - Periscope",
                 self.name,
                 self.current + 1
             ),

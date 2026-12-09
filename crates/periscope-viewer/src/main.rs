@@ -219,11 +219,9 @@ fn run() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     // Not for snapshots, which scripts take, nor for sessions from the
     // list, which looks for updates itself.
-    let updates = if options.snapshot.is_none() && !options.from_list {
-        update::start(|note| println!("{note}"))
-    } else {
-        None
-    };
+    if options.snapshot.is_none() && !options.from_list {
+        update::mention();
+    }
 
     let (addr, name) = match &options.host {
         Some(host) => (
@@ -284,13 +282,7 @@ fn run() -> anyhow::Result<()> {
             &path,
             options.every,
         ),
-        None => {
-            let result = window::run(&runtime, session, options.start, screen, &name);
-            if let Some(updates) = updates {
-                updates.finish();
-            }
-            result
-        }
+        None => window::run(&runtime, session, options.start, screen, &name),
     }
 }
 
@@ -456,7 +448,7 @@ fn hostname() -> String {
         .and_then(|out| String::from_utf8(out.stdout).ok())
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "periscope viewer".to_string())
+        .unwrap_or_else(|| "Periscope viewer".to_string())
 }
 
 /// Asks the host list for the pairing code, over this session's output and

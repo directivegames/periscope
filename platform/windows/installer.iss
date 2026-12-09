@@ -15,7 +15,8 @@
 ; starts it again; uninstalling runs `periscope-host service uninstall`.
 ;
 ; periscope updates itself by running a newer setup with /SILENT or
-; /VERYSILENT (crates/periscope-update/src/install.rs).
+; /VERYSILENT (crates/periscope-update/src/install.rs). From the viewer it
+; adds /RELAUNCH=yes, and the setup starts the viewer again afterwards.
 
 #ifndef Version
   #error Pass /DVersion=<version>
@@ -37,18 +38,18 @@
 
 [Setup]
 AppId={{{#AppGuid}}
-AppName=periscope
+AppName=Periscope
 AppVersion={#Version}
-AppVerName=periscope {#Version}
-AppPublisher=periscope
+AppVerName=Periscope {#Version}
+AppPublisher=Periscope
 AppPublisherURL=https://github.com/directivegames/periscope
 AppSupportURL=https://github.com/directivegames/periscope/issues
 AppUpdatesURL=https://github.com/directivegames/periscope/releases
 VersionInfoVersion={#FileVersion}
-VersionInfoProductName=periscope
-VersionInfoDescription=periscope Setup
+VersionInfoProductName=Periscope
+VersionInfoDescription=Periscope Setup
 DefaultDirName={autopf}\periscope
-DefaultGroupName=periscope
+DefaultGroupName=Periscope
 DisableProgramGroupPage=yes
 DisableDirPage=auto
 PrivilegesRequired=admin
@@ -59,7 +60,7 @@ OutputDir={#OutputDir}
 OutputBaseFilename={#OutputName}
 SetupIconFile=..\..\assets\icon\periscope.ico
 UninstallDisplayIcon={app}\periscope.exe
-UninstallDisplayName=periscope
+UninstallDisplayName=Periscope
 WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
@@ -76,9 +77,20 @@ Source: "{#Source}\periscope.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Source}\periscope-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Source}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
 
+[InstallDelete]
+; Shortcuts from before the name was Periscope: deleting them first makes
+; the new ones take the new spelling.
+Type: files; Name: "{autoprograms}\periscope.lnk"
+Type: files; Name: "{autoprograms}\periscope host.lnk"
+
 [Icons]
-Name: "{autoprograms}\periscope"; Filename: "{app}\periscope.exe"
-Name: "{autoprograms}\periscope host"; Filename: "{app}\periscope-host.exe"
+Name: "{autoprograms}\Periscope"; Filename: "{app}\periscope.exe"
+Name: "{autoprograms}\Periscope host"; Filename: "{app}\periscope-host.exe"
+
+[Run]
+; After an update from the viewer (silent, /RELAUNCH=yes): start it again,
+; as the user rather than as the administrator the setup runs as.
+Filename: "{app}\periscope.exe"; Flags: nowait runasoriginaluser; Check: Relaunch
 
 [UninstallDelete]
 Type: dirifempty; Name: "{app}"
@@ -96,6 +108,11 @@ begin
     Result := Code
   else
     Result := -1;
+end;
+
+function Relaunch: Boolean;
+begin
+  Result := WizardSilent and (CompareText(ExpandConstant('{param:relaunch|no}'), 'yes') = 0);
 end;
 
 function ServiceExists: Boolean;
@@ -135,7 +152,7 @@ begin
   else if WizardIsTaskSelected('service') and not (WasInstalled and WizardSilent) then
   begin
     if RunHidden(ExpandConstant('{app}\periscope-host.exe'), 'service install') <> 0 then
-      SuppressibleMsgBox('Could not install the periscope service. Run "periscope-host service install" in an administrator prompt to see why.',
+      SuppressibleMsgBox('Could not install the Periscope service. Run "periscope-host service install" in an administrator prompt to see why.',
         mbError, MB_OK, IDOK);
   end;
 end;

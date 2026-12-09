@@ -35,7 +35,7 @@ use periscope_core::identity::Fingerprint;
 use periscope_core::trust::TrustStore;
 
 use crate::discover::{self, Change};
-use crate::update::{Note, Updates};
+use crate::update::{self, State as UpdateState};
 
 /// Sends the pair dialog's code; false while the code is not six digits.
 type Submit = dyn Fn(&mut Window, &mut App) -> bool;
@@ -61,7 +61,7 @@ pub fn run(dir: PathBuf, name: String, fingerprint: String) {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(420.), px(360.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("periscope".into()),
+                    title: Some("Periscope".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -192,16 +192,11 @@ struct HostsWindow {
     pairing: Option<String>,
     theme: ThemeChoice,
     error: Option<SharedString>,
-    update_note: Option<SharedString>,
-    /// The user asked to check for updates, and the answer is not in yet.
-    checking: bool,
     news: UnboundedSender<News>,
-    /// Lines about updates, for the footer.
-    notes: UnboundedSender<Note>,
-    /// The release page, when the user has to get a new release there.
-    update_page: Option<String>,
-    /// Downloaded updates wait here to be installed when the window closes.
-    updates: Option<Updates>,
+    /// What the footer says about updates.
+    update: UpdateState,
+    /// A check or download. Dropping it stops listening for the answer.
+    _update_task: Option<Task<()>>,
     _browse: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -252,39 +247,16 @@ impl HostsWindow {
         });
 
         let (news, mut news_rx) = unbounded::<News>();
-        let (notes, mut notes_rx) = unbounded::<Note>();
-        let updates = Updates::new();
-        if periscope_update::checks_enabled() {
-            let notes = notes.clone();
-            updates.check(false, move |note| {
-                let _ = notes.unbounded_send(note);
-            });
-        }
-        let tasks = vec![
-            cx.spawn_in(window, async move |this, cx| {
-                while let Some(news) = news_rx.next().await {
-                    if this
-                        .update_in(cx, |this, window, cx| this.on_news(news, window, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
+        let tasks = vec![cx.spawn_in(window, async move |this, cx| {
+            while let Some(news) = news_rx.next().await {
+                if this
+                    .update_in(cx, |this, window, cx| this.on_news(news, window, cx))
+                    .is_err()
+                {
+                    break;
                 }
-            }),
-            cx.spawn(async move |this, cx| {
-                while let Some(note) = notes_rx.next().await {
-                    let shown = this.update(cx, |this, cx| {
-                        this.update_note = Some(note.text.into());
-                        this.update_page = note.page;
-                        this.checking = false;
-                        cx.notify();
-                    });
-                    if shown.is_err() {
-                        break;
-                    }
-                }
-            }),
-        ];
+            }
+        })];
 
         let theme =
             ThemeChoice::parse(&std::fs::read_to_string(dir.join("theme.txt")).unwrap_or_default());
@@ -301,23 +273,13 @@ impl HostsWindow {
             pairing: None,
             theme,
             error,
-            update_note: None,
-            checking: false,
             news,
-            notes,
-            update_page: None,
-            updates: Some(updates),
+            update: UpdateState::Idle,
+            _update_task: None,
             _browse: None,
             _tasks: tasks,
             _subscriptions: Vec::new(),
         };
-        // A downloaded update installs as the window closes.
-        subscriptions.push(cx.on_app_quit(|this, _| {
-            if let Some(updates) = this.updates.take() {
-                updates.finish();
-            }
-            async {}
-        }));
         // Follows the system between light and dark while it is the choice.
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
             if this.theme == ThemeChoice::System {
@@ -326,6 +288,9 @@ impl HostsWindow {
         }));
         this._subscriptions = subscriptions;
         this.apply_theme(window, cx);
+        if periscope_update::checks_enabled() {
+            this.check_for_updates(false, cx);
+        }
         match demo_hosts {
             Some(hosts) => this.seen = hosts,
             None => this.browse(cx),
@@ -555,23 +520,218 @@ impl HostsWindow {
         });
     }
 
-    /// Looks for a newer release now, for the footer's button.
-    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
-        let Some(updates) = &self.updates else {
+    /// Asks GitHub for a newer release. `asked`: the user clicked Check for
+    /// updates, so the footer says what it found even if there is nothing.
+    fn check_for_updates(&mut self, asked: bool, cx: &mut Context<Self>) {
+        if asked {
+            self.update = UpdateState::Checking;
+        }
+        let task = cx.background_spawn(async move { update::check(asked) });
+        self._update_task = Some(cx.spawn(async move |this, cx| {
+            let found = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.update = found;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Downloads the offered release on a thread of its own, showing how far
+    /// it got.
+    fn download_update(&mut self, cx: &mut Context<Self>) {
+        let UpdateState::Available(release) = &self.update else {
             return;
         };
-        let notes = self.notes.clone();
-        let started = updates.check(true, move |note| {
-            let _ = notes.unbounded_send(note);
+        let release = release.clone();
+        let version = release.version.to_string();
+        self.update = UpdateState::Downloading {
+            version: version.clone(),
+            done: 0,
+            total: release.asset.size,
+        };
+        let (tx, mut rx) = unbounded::<Result<(u64, u64), Option<String>>>();
+        std::thread::spawn(move || {
+            let progress = tx.clone();
+            let result = update::download(&release, |done, total| {
+                let _ = progress.unbounded_send(Ok((done, total)));
+            });
+            let _ = tx.unbounded_send(Err(result.err().map(|err| format!("{err:#}"))));
         });
-        self.update_page = None;
-        if started {
-            self.checking = true;
-            self.update_note = Some("Checking for updates…".into());
-        } else {
-            self.update_note = Some("periscope is already checking for updates.".into());
-        }
+        self._update_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(message) = rx.next().await {
+                let alive = this.update(cx, |this, cx| {
+                    this.update = match message {
+                        Ok((done, total)) => UpdateState::Downloading {
+                            version: version.clone(),
+                            done,
+                            total,
+                        },
+                        Err(None) => UpdateState::Ready(version.clone()),
+                        Err(Some(err)) => UpdateState::Failed {
+                            text: format!("Could not update to Periscope {version}: {err}"),
+                            page: Some(format!(
+                                "https://github.com/{}/releases/latest",
+                                periscope_update::repo()
+                            )),
+                        },
+                    };
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        }));
         cx.notify();
+    }
+
+    /// Installs the downloaded release and starts it, after asking when
+    /// that would end sessions: the setup closes them.
+    fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.sessions.len();
+        if open == 0 {
+            self.restart_now(cx);
+            return;
+        }
+        let this = cx.entity().downgrade();
+        let body: SharedString = if open == 1 {
+            "Updating closes the session that is open.".into()
+        } else {
+            format!("Updating closes the {open} sessions that are open.").into()
+        };
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .title("Restart to update?")
+                .description(body.clone())
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("update-cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("update-ok")
+                                .label("Restart to update")
+                                .primary()
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = this.update(cx, |this, cx| this.restart_now(cx));
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn restart_now(&mut self, cx: &mut Context<Self>) {
+        let UpdateState::Ready(version) = &self.update else {
+            return;
+        };
+        match update::restart(version) {
+            Ok(()) => cx.quit(),
+            Err(err) => {
+                self.update = UpdateState::Failed {
+                    text: format!("Could not install Periscope {version}: {err:#}"),
+                    page: None,
+                };
+                cx.notify();
+            }
+        }
+    }
+
+    /// The footer's right side: what it says about updates, and its buttons.
+    fn update_footer(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let text = |text: String| div().min_w_0().truncate().child(text).into_any_element();
+        let check = |label: &'static str, cx: &mut Context<Self>| {
+            Button::new("check-updates")
+                .label(label)
+                .ghost()
+                .xsmall()
+                .flex_none()
+                .loading(matches!(self.update, UpdateState::Checking))
+                .disabled(matches!(self.update, UpdateState::Checking))
+                .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(true, cx)))
+                .into_any_element()
+        };
+        let page = |url: String| {
+            Button::new("release-page")
+                .label("Release page")
+                .ghost()
+                .xsmall()
+                .flex_none()
+                .on_click(move |_, _, cx| cx.open_url(&url))
+                .into_any_element()
+        };
+        let version = env!("CARGO_PKG_VERSION");
+        match &self.update {
+            UpdateState::Idle => vec![
+                text(format!("Periscope {version}")),
+                check("Check for updates", cx),
+            ],
+            UpdateState::Checking => vec![
+                text("Checking for updates…".into()),
+                check("Check for updates", cx),
+            ],
+            UpdateState::Latest => vec![
+                text(format!("Periscope {version} is the latest version.")),
+                check("Check for updates", cx),
+            ],
+            UpdateState::Available(release) => vec![
+                text(format!("Periscope {} is available", release.version)),
+                Button::new("update")
+                    .label("Update")
+                    .primary()
+                    .xsmall()
+                    .flex_none()
+                    .on_click(cx.listener(|this, _, _, cx| this.download_update(cx)))
+                    .into_any_element(),
+            ],
+            UpdateState::Elsewhere(release) => vec![
+                text(format!("Periscope {} is out", release.version)),
+                page(release.page_url.clone()),
+            ],
+            UpdateState::Downloading {
+                version,
+                done,
+                total,
+            } => {
+                let percent = (done * 100).checked_div(*total).unwrap_or(0).min(100);
+                vec![text(format!("Downloading Periscope {version}… {percent}%"))]
+            }
+            UpdateState::Ready(version) => vec![
+                text(format!("Periscope {version} is ready")),
+                Button::new("restart-to-update")
+                    .label("Restart to update")
+                    .primary()
+                    .xsmall()
+                    .flex_none()
+                    .on_click(cx.listener(|this, _, window, cx| this.restart_to_update(window, cx)))
+                    .into_any_element(),
+            ],
+            UpdateState::Failed {
+                text: failed,
+                page: url,
+            } => {
+                let mut row = vec![
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(cx.theme().danger)
+                        .child(failed.clone())
+                        .into_any_element(),
+                ];
+                if let Some(url) = url {
+                    row.push(page(url.clone()));
+                }
+                row.push(check("Check again", cx));
+                row
+            }
+        }
     }
 
     /// Asks before forgetting a paired host, then forgets it.
@@ -730,7 +890,7 @@ impl Render for HostsWindow {
                         div()
                             .text_lg()
                             .font_weight(FontWeight::BOLD)
-                            .child("periscope"),
+                            .child("Periscope"),
                     ),
             )
             .child(
@@ -900,30 +1060,7 @@ impl Render for HostsWindow {
                     .min_w_0()
                     .justify_end()
                     .gap_3()
-                    .child(div().min_w_0().truncate().child(match &self.update_note {
-                        Some(note) => note.clone(),
-                        None => format!("periscope {}", env!("CARGO_PKG_VERSION")).into(),
-                    }))
-                    .when_some(self.update_page.clone(), |el, page| {
-                        el.child(
-                            Button::new("release-page")
-                                .label("Release page")
-                                .ghost()
-                                .xsmall()
-                                .flex_none()
-                                .on_click(move |_, _, cx| cx.open_url(&page)),
-                        )
-                    })
-                    .child(
-                        Button::new("check-updates")
-                            .label("Check for updates")
-                            .ghost()
-                            .xsmall()
-                            .flex_none()
-                            .loading(self.checking)
-                            .disabled(self.checking)
-                            .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(cx))),
-                    ),
+                    .children(self.update_footer(cx)),
             );
 
         let _ = window;

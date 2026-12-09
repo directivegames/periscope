@@ -53,7 +53,7 @@ periscope-host service install
 
 - The service looks for a new release when it starts and every 6 hours, downloads it, and installs it as soon as no viewer is connected.
 - A host you start yourself only says that there is a new release, since a viewer may be using it.
-- The viewer looks when its list opens and when you click Check for updates. On Windows without the service, it installs the new release when you close it, which asks for administrator rights. On macOS it installs it at once, for the next start.
+- The viewer looks when its list opens and when you click Check for updates. Update downloads the new release, and Restart to update installs it and opens the viewer again. On Windows that runs the setup, which asks for administrator rights and updates the host and the service too. A viewer started from the command line only says that there is a new release.
 
 ## Pairings
 

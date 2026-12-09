@@ -93,11 +93,13 @@ pub fn check_now(current: &Version) -> anyhow::Result<Option<Release>> {
 }
 
 /// Downloads `release`'s installer and checksums, checks them, and installs
-/// over `target`, keeping a Windows setup in `downloads`.
+/// over `target`, keeping a Windows setup in `downloads`. `progress` gets
+/// the bytes downloaded so far and the total.
 pub fn download_and_install(
     release: &Release,
     target: &Install,
     downloads: &Path,
+    mut progress: impl FnMut(u64, u64),
 ) -> anyhow::Result<()> {
     let agent = agent();
     let sums = agent
@@ -121,13 +123,22 @@ pub fn download_and_install(
         bail!("{name} is too large ({total} bytes)");
     }
     let mut bytes = Vec::with_capacity(total as usize);
-    response
+    let mut reader = response
         .body_mut()
         .with_config()
         .limit(MAX_DOWNLOAD)
-        .reader()
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("the download of {name} failed"))?;
+        .reader();
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let read = reader
+            .read(&mut chunk)
+            .with_context(|| format!("the download of {name} failed"))?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        progress(bytes.len() as u64, total);
+    }
 
     install::verify(&bytes, &expected)?;
     install::install(target, downloads, &release.version.to_string(), &bytes)
@@ -150,7 +161,7 @@ pub fn update_cli(program: &str) -> anyhow::Result<()> {
     let downloads = user_downloads();
     install::cleanup(&target, &downloads);
     println!("Downloading {}...", release.asset.name);
-    download_and_install(&release, &target, &downloads)?;
+    download_and_install(&release, &target, &downloads, |_, _| {})?;
     match target {
         Install::Setup(_) => {
             // The setup replaces this program, so it runs after we exit.

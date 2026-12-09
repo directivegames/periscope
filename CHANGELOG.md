@@ -2,6 +2,11 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## 0.2.4 (2026-12-09)
+
+- The viewer updates as grit does: Update downloads the new version, and Restart to update installs it and opens Periscope again. This works with the service installed too; the viewer no longer leaves the update to the service, and no longer installs when you close it.
+- The app is called Periscope in its windows, the Start menu, the list of installed apps and Task Manager. The programs and commands keep their names, such as `periscope` and `periscope-host`.
+
 ## 0.2.3 (2026-12-09)
 
 - A dark theme for the viewer's window. It follows the system by default; the sun and moon button in the header picks light or dark instead.

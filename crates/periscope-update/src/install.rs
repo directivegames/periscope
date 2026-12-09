@@ -128,6 +128,8 @@ pub fn cleanup(target: &Install, downloads: &Path) {
 pub enum Show {
     /// A progress window, and the administrator prompt.
     Progress,
+    /// As `Progress`, and then the setup starts the viewer again.
+    Relaunch,
     /// Nothing: for the service, which runs as SYSTEM.
     Nothing,
 }
@@ -147,16 +149,36 @@ pub fn start_setup(downloads: &Path, version: &str, show: Show) -> anyhow::Resul
 
 /// The setup's command line. It keeps the folder and tasks of the installed
 /// copy (Inno Setup reads them from the uninstall entry).
-fn setup_args(show: Show) -> [&'static str; 4] {
-    [
+fn setup_args(show: Show) -> Vec<&'static str> {
+    let mut args = vec![
         match show {
-            Show::Progress => "/SILENT",
+            Show::Progress | Show::Relaunch => "/SILENT",
             Show::Nothing => "/VERYSILENT",
         },
         "/SUPPRESSMSGBOXES",
         "/NORESTART",
         "/SP-",
-    ]
+    ];
+    if show == Show::Relaunch {
+        // `Relaunch` in platform/windows/installer.iss.
+        args.push("/RELAUNCH=yes");
+    }
+    args
+}
+
+/// Starts the new version of the viewer, after [`install`]; the caller then
+/// quits. On Windows this runs the setup, which installs it and then starts
+/// the viewer; on macOS the bundle is already replaced.
+pub fn relaunch(target: &Install, downloads: &Path, version: &str) -> anyhow::Result<()> {
+    match target {
+        Install::Setup(_) => start_setup(downloads, version, Show::Relaunch).map(drop),
+        Install::Bundle(bundle) => Command::new("open")
+            .arg("-n")
+            .arg(bundle)
+            .spawn()
+            .map(drop)
+            .context("could not start the new version"),
+    }
 }
 
 /// Whether the Windows service is installed on this machine. Then it
@@ -290,6 +312,7 @@ mod tests {
             ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"]
         );
         assert_eq!(setup_args(Show::Nothing)[0], "/VERYSILENT");
+        assert_eq!(setup_args(Show::Relaunch).last(), Some(&"/RELAUNCH=yes"));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# periscope
+# Periscope
 
 A remote desktop for your local network, for Windows and macOS. Run the host on the computer you want to control and the viewer on the one you sit at. The viewer finds hosts on the network by itself: no account, cloud relay or port forwarding.
 
@@ -11,7 +11,7 @@ A remote desktop for your local network, for Windows and macOS. Run the host on 
 
 Download the installer from the [latest release](https://github.com/directivegames/periscope/releases/latest):
 
-- **Windows 10 or 11** (x64): run `periscope-VERSION-windows-x64-setup.exe`. It installs the viewer (**periscope** in the Start menu) and the host (**periscope host**). On a computer you want to control, tick **Run the host as a service**: then the host starts with Windows and also shows the lock screen and UAC prompts.
+- **Windows 10 or 11** (x64): run `periscope-VERSION-windows-x64-setup.exe`. It installs the viewer (**Periscope** in the Start menu) and the host (**Periscope host**). On a computer you want to control, tick **Run the host as a service**: then the host starts with Windows and also shows the lock screen and UAC prompts.
 - **macOS 12.3 or later**: open `periscope-VERSION-macos-universal.dmg` and drag `periscope.app` to Applications.
 
 The builds are not code-signed, so SmartScreen and Gatekeeper warn the first time. The `README.txt` that comes with them says how to open them anyway.
@@ -19,7 +19,7 @@ The builds are not code-signed, so SmartScreen and Gatekeeper warn the first tim
 ## Use it
 
 1. On the computer to control, start the host, or install it as a service. On a Mac, run `/Applications/periscope.app/Contents/MacOS/periscope-host` in Terminal, and give it Screen Recording and Accessibility permission when it asks.
-2. On the computer you sit at, open periscope. It lists the hosts on your network.
+2. On the computer you sit at, open Periscope. It lists the hosts on your network.
 3. The first time, click **Pair**. The host shows a six-digit code on its screen; type it in the viewer. After that the two remember each other, and **Connect** is enough.
 
 The list shows each paired host as online, in use by another viewer, or offline, with its screens and when you last used it. **Forget** unpairs a host. The sun and moon button in the header picks a light or dark look, or follows the system. To reach a host that is not listed, such as one on another network, type its address in the search box and press Enter.
@@ -34,7 +34,7 @@ In a session:
 
 ## Updates
 
-Installed copies update themselves from GitHub releases. The Windows service installs a new version within 6 hours, when no viewer is connected. The viewer looks when it opens, or when you click **Check for updates**; on Windows it installs the new version when you close it.
+Installed copies update themselves from GitHub releases. The Windows service installs a new version within 6 hours, when no viewer is connected. The viewer looks when it opens, or when you click **Check for updates**. **Update** downloads the new version, and **Restart to update** installs it and opens Periscope again. On Windows that asks for administrator rights.
 
 ## Limits
 
@@ -46,5 +46,5 @@ Installed copies update themselves from GitHub releases. The Windows service ins
 ## More
 
 - [docs/command-line.md](docs/command-line.md): every option, the Windows service by hand, and where pairings are kept.
-- [docs/development.md](docs/development.md): building, testing and releasing periscope.
+- [docs/development.md](docs/development.md): building, testing and releasing Periscope.
 - [docs/design.md](docs/design.md): how it works.
