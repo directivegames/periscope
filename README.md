@@ -20,7 +20,7 @@ The builds are not code-signed, so SmartScreen and Gatekeeper warn the first tim
 Installed copies update themselves from GitHub releases:
 
 - The Windows service looks for a new release when it starts and every 6 hours. It downloads it and installs it as soon as no viewer is connected, without asking.
-- The viewer looks when it starts. On Windows without the service, it downloads the new release and installs it when you close the viewer; this asks for administrator rights. On macOS it installs it at once, for the next start.
+- The viewer looks when it starts, and when you click Check for updates in its window. On Windows without the service, it downloads the new release and installs it when you close the viewer; this asks for administrator rights. On macOS it installs it at once, for the next start.
 - A host you start yourself only says that there is a new release, since a viewer may be using it.
 - `periscope --update` or `periscope-host --update` installs the latest release at once. `--version` prints the version.
 - The host's `--no-update` turns this off, also for the service: `periscope-host service install --no-update`.
@@ -42,7 +42,7 @@ The viewer opens a window that lists hosts:
 - **Paired**: hosts this viewer has paired with. Each says whether it is online, in use by another viewer, or offline (not seen on the network; it keeps its last address and when you last used it), how many screens it has, and whether it runs as a service. Connect opens the session in a window of its own. Forget unpairs it.
 - **Found on this network**: other hosts that announce themselves over mDNS. Pair asks for the code the host shows, then connects.
 - The box at the top finds a host by name or address. Type an address, such as `192.168.1.20` or `192.168.1.20:47801`, and press Enter or Connect to address to reach a host that is not listed, for example on another network.
-- The footer shows this viewer's name and fingerprint, and a new release when there is one.
+- The footer shows this viewer's name and fingerprint, and a new release when there is one. Check for updates asks GitHub again.
 
 From a terminal, `periscope 192.168.1.20` connects to that host with no list, and `periscope --find` connects to the first host found on the LAN, paired ones first. Both ask for the pairing code on the terminal when needed.
 

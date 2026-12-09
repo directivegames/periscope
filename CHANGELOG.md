@@ -2,6 +2,10 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## 0.2.1 (2026-12-09)
+
+- Check for updates in the viewer's window asks GitHub for a new release at once.
+
 ## 0.2.0 (2026-12-09)
 
 - The viewer opens a window that lists the hosts it has paired with and the ones on the network. Each shows whether it is online, in use or offline, its screens and when you last used it. Connect, Pair (with the code in a dialog) and Forget are buttons, and an address typed in the search box reaches a host that is not listed.

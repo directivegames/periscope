@@ -32,7 +32,7 @@ use periscope_core::identity::Fingerprint;
 use periscope_core::trust::TrustStore;
 
 use crate::discover::{self, Change};
-use crate::update::{self, Updates};
+use crate::update::{Note, Updates};
 
 /// Sends the pair dialog's code; false while the code is not six digits.
 type Submit = dyn Fn(&mut Window, &mut App) -> bool;
@@ -112,7 +112,13 @@ struct HostsWindow {
     sessions: HashMap<String, Session>,
     error: Option<SharedString>,
     update_note: Option<SharedString>,
+    /// The user asked to check for updates, and the answer is not in yet.
+    checking: bool,
     news: UnboundedSender<News>,
+    /// Lines about updates, for the footer.
+    notes: UnboundedSender<Note>,
+    /// The release page, when the user has to get a new release there.
+    update_page: Option<String>,
     /// Downloaded updates wait here to be installed when the window closes.
     updates: Option<Updates>,
     _browse: Option<Task<()>>,
@@ -151,10 +157,14 @@ impl HostsWindow {
         });
 
         let (news, mut news_rx) = unbounded::<News>();
-        let (notes, mut notes_rx) = unbounded::<String>();
-        let updates = update::start(move |note| {
-            let _ = notes.unbounded_send(note);
-        });
+        let (notes, mut notes_rx) = unbounded::<Note>();
+        let updates = Updates::new();
+        if periscope_update::checks_enabled() {
+            let notes = notes.clone();
+            updates.check(false, move |note| {
+                let _ = notes.unbounded_send(note);
+            });
+        }
         let tasks = vec![
             cx.spawn_in(window, async move |this, cx| {
                 while let Some(news) = news_rx.next().await {
@@ -169,7 +179,9 @@ impl HostsWindow {
             cx.spawn(async move |this, cx| {
                 while let Some(note) = notes_rx.next().await {
                     let shown = this.update(cx, |this, cx| {
-                        this.update_note = Some(note.into());
+                        this.update_note = Some(note.text.into());
+                        this.update_page = note.page;
+                        this.checking = false;
                         cx.notify();
                     });
                     if shown.is_err() {
@@ -190,8 +202,11 @@ impl HostsWindow {
             sessions: HashMap::new(),
             error,
             update_note: None,
+            checking: false,
             news,
-            updates,
+            notes,
+            update_page: None,
+            updates: Some(updates),
             _browse: None,
             _tasks: tasks,
             _subscriptions: Vec::new(),
@@ -403,6 +418,25 @@ impl HostsWindow {
                         ),
                 )
         });
+    }
+
+    /// Looks for a newer release now, for the footer's button.
+    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        let Some(updates) = &self.updates else {
+            return;
+        };
+        let notes = self.notes.clone();
+        let started = updates.check(true, move |note| {
+            let _ = notes.unbounded_send(note);
+        });
+        self.update_page = None;
+        if started {
+            self.checking = true;
+            self.update_note = Some("Checking for updates…".into());
+        } else {
+            self.update_note = Some("periscope is already checking for updates.".into());
+        }
+        cx.notify();
     }
 
     /// Asks before forgetting a paired host, then forgets it.
@@ -714,11 +748,38 @@ impl Render for HostsWindow {
             .border_color(theme.border)
             .text_xs()
             .text_color(theme.muted_foreground)
-            .child(self.me.clone())
-            .child(match &self.update_note {
-                Some(note) => note.clone(),
-                None => format!("periscope {}", env!("CARGO_PKG_VERSION")).into(),
-            });
+            .child(div().flex_none().child(self.me.clone()))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .justify_end()
+                    .gap_3()
+                    .child(div().min_w_0().truncate().child(match &self.update_note {
+                        Some(note) => note.clone(),
+                        None => format!("periscope {}", env!("CARGO_PKG_VERSION")).into(),
+                    }))
+                    .when_some(self.update_page.clone(), |el, page| {
+                        el.child(
+                            Button::new("release-page")
+                                .label("Release page")
+                                .ghost()
+                                .xsmall()
+                                .flex_none()
+                                .on_click(move |_, _, cx| cx.open_url(&page)),
+                        )
+                    })
+                    .child(
+                        Button::new("check-updates")
+                            .label("Check for updates")
+                            .ghost()
+                            .xsmall()
+                            .flex_none()
+                            .loading(self.checking)
+                            .disabled(self.checking)
+                            .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(cx))),
+                    ),
+            );
 
         let _ = window;
         v_flex()
