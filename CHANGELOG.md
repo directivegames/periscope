@@ -2,6 +2,13 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## 0.5.0 (2026-12-10)
+
+- A session's window title shows the frame rate, bitrate and round trip, updated every second.
+- Ctrl+Alt+Shift+S in a session shows or hides more stats: the host's and viewer's frame rates, what the host sent and what arrived, encode and decode times, keyframes asked for, and the encoder and decoder.
+- While connected, the host's card in the list shows the frame rate, bitrate and round trip.
+- This version cannot connect to 0.4.4 and older: update both computers.
+
 ## 0.4.4 (2026-12-09)
 
 - The Mac app is signed with Directive Games' Developer ID and notarized by Apple, so it opens without a warning. macOS sees it as signed by someone new, so allow Periscope once more in Privacy & Security > Screen Recording and Accessibility after this update; later updates keep it.
