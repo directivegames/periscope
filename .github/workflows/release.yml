@@ -262,6 +262,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/aarch64-apple-darwin
+            # Build scripts and proc macros, which a --target build keeps here.
+            target/release
             target/debug
           key: release-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: release-${{ runner.os }}-
@@ -276,6 +278,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/aarch64-apple-darwin
+            # Build scripts and proc macros, which a --target build keeps here.
+            target/release
             target/debug
           key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Check the bundle
