@@ -158,9 +158,40 @@ fn put(clipboard: &mut arboard::Clipboard, clip: Clip) -> anyhow::Result<()> {
                 bytes: Cow::Owned(rgba.into_raw()),
             })?
         }
-        Clip::Files(paths) => clipboard.set().file_list(&paths)?,
+        Clip::Files(paths) => {
+            // On Windows arboard adds the file list to what the clipboard
+            // holds without clearing it. Explorer reads its own formats
+            // first, so it would paste the file copied before this one.
+            clipboard.clear()?;
+            clipboard.set().file_list(&paths)?
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Changes this computer's clipboard, so it runs only when asked:
+    /// `cargo test -p periscope-clipboard -- --ignored`.
+    #[test]
+    #[ignore]
+    fn putting_files_replaces_everything_on_the_clipboard() {
+        let dir = std::env::temp_dir().join(format!("periscope-put-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("new.txt");
+        std::fs::write(&file, "new").unwrap();
+        let mut clipboard = arboard::Clipboard::new().unwrap();
+        clipboard.set_text("what was copied before").unwrap();
+        put(&mut clipboard, Clip::Files(vec![file.clone()])).unwrap();
+        let files = clipboard.get().file_list().unwrap();
+        let text = clipboard.get_text();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(files.len(), 1);
+        assert!(files[0].ends_with("new.txt"));
+        assert!(text.is_err(), "the old copy is still there: {text:?}");
+    }
 }
 
 /// Tells whether the clipboard may have changed, without reading it. Reading
