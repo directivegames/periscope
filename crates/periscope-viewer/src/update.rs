@@ -6,8 +6,15 @@
 //!
 //! Everything here blocks, so the window runs it on threads of its own.
 
-use periscope_update::install;
-use periscope_update::{Release, check_now, current_version, download_and_install};
+use std::sync::Mutex;
+
+use anyhow::Context;
+use periscope_update::install::{self, Staged};
+use periscope_update::{Release, check_now, current_version};
+
+/// The checked download that [`restart`] installs, with its checksum, which
+/// is checked again then.
+static STAGED: Mutex<Option<Staged>> = Mutex::new(None);
 
 /// What the list's footer says about updates.
 #[derive(Clone, Debug, Default)]
@@ -28,7 +35,7 @@ pub enum State {
         done: u64,
         total: u64,
     },
-    /// Downloaded (Windows) or installed (macOS); a restart runs it.
+    /// Downloaded and checked; a restart installs it.
     Ready(String),
     Failed {
         text: String,
@@ -57,13 +64,21 @@ pub fn download(release: &Release, progress: impl FnMut(u64, u64)) -> anyhow::Re
     let target = install::locate()?;
     let downloads = periscope_update::user_downloads();
     install::cleanup(&target, &downloads);
-    download_and_install(release, &target, &downloads, progress)
+    let staged = periscope_update::download(release, &target, &downloads, progress)?;
+    *STAGED.lock().unwrap_or_else(|e| e.into_inner()) = Some(staged);
+    Ok(())
 }
 
-/// Starts the downloaded `version`. The caller then quits.
+/// Installs the downloaded `version` and starts it. The caller then quits.
 pub fn restart(version: &str) -> anyhow::Result<()> {
     let target = install::locate()?;
-    install::relaunch(&target, &periscope_update::user_downloads(), version)
+    let staged = STAGED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .filter(|s| s.version == version)
+        .with_context(|| format!("Periscope {version} has not been downloaded"))?;
+    install::relaunch(&target, &staged)
 }
 
 /// For a session started from the command line: says so if there is a newer

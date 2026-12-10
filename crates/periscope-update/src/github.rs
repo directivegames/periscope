@@ -1,7 +1,7 @@
 //! GitHub releases: what the latest release is and which of its files fits
 //! this platform.
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, anyhow, bail, ensure};
 use semver::Version;
 use serde_json::Value;
 
@@ -86,12 +86,25 @@ pub fn parse_latest(
         .find(|a| a.name == "SHA256SUMS.txt")
         .map(|a| a.url.clone())
         .ok_or_else(|| anyhow!("release {version} has no SHA256SUMS.txt"))?;
+    for url in [&asset.url, &sums_url] {
+        ensure!(
+            is_https(url),
+            "release {version} has a download that is not https: {url}"
+        );
+    }
     Ok(Some(Release {
         version,
         page_url: v["html_url"].as_str().unwrap_or_default().to_string(),
         asset,
         sums_url,
     }))
+}
+
+/// Whether `url` is an https address with a host.
+pub fn is_https(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        && url.len() > 8
 }
 
 /// The SHA-256 (lower-case hex) that `SHA256SUMS.txt` lists for `name`.
@@ -171,6 +184,27 @@ mod tests {
             parse_latest(&pre, &v("0.1.0"), &["-windows-x64-setup.exe"]).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn downloads_must_use_https() {
+        assert!(is_https(
+            "https://github.com/o/r/releases/download/v1/a.exe"
+        ));
+        assert!(is_https("HTTPS://github.com/a"));
+        assert!(!is_https("http://github.com/a"));
+        assert!(!is_https("https://"));
+        assert!(!is_https("file:///C:/a.exe"));
+        assert!(!is_https(""));
+
+        let plain = LATEST.replace(
+            "https://example.test/setup.exe",
+            "http://example.test/setup.exe",
+        );
+        let e = parse_latest(&plain, &v("0.1.0"), &["-windows-x64-setup.exe"]).unwrap_err();
+        assert!(e.to_string().contains("not https"), "{e}");
+        let sums = LATEST.replace("https://example.test/sums", "http://example.test/sums");
+        assert!(parse_latest(&sums, &v("0.1.0"), &["-windows-x64-setup.exe"]).is_err());
     }
 
     #[test]

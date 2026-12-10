@@ -1,5 +1,9 @@
 //! Installing a downloaded release over the running copy.
 //!
+//! A checked download is first saved ([`stage`]), and installed later,
+//! when nothing is in the way. Its SHA-256 is checked again right before
+//! it is used, so a file changed on disk in between is refused.
+//!
 //! - Windows: the release's setup exe (Inno Setup,
 //!   `platform/windows/installer.iss`). Only copies the installer put in
 //!   place update themselves. The setup runs without questions after the
@@ -11,6 +15,7 @@
 //!   on the next start. Any failure puts it back.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -67,59 +72,133 @@ fn locate_from(exe: &Path, installed: impl Fn(&Path) -> bool) -> anyhow::Result<
 
 /// Checks the download against the SHA-256 from `SHA256SUMS.txt`.
 pub fn verify(bytes: &[u8], expected_hex: &str) -> anyhow::Result<()> {
-    let actual: String = Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    check_hash(&hex(&Sha256::digest(bytes)), expected_hex)
+}
+
+fn check_hash(actual: &str, expected_hex: &str) -> anyhow::Result<()> {
     if !actual.eq_ignore_ascii_case(expected_hex) {
         bail!("the download is damaged (SHA-256 {actual}, expected {expected_hex})");
     }
     Ok(())
 }
 
-/// Where the downloaded setup for `version` waits in `downloads`.
-fn setup_path(downloads: &Path, version: &str) -> PathBuf {
-    downloads.join(format!("periscope-{version}-setup.exe"))
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Installs the release `version` from its downloaded installer. On
-/// Windows this saves the setup in `downloads` for [`start_setup`]; on
-/// macOS it replaces the bundle from the disk image.
-pub fn install(
+/// A checked installer saved on disk, waiting to be installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Staged {
+    pub version: String,
+    /// The setup exe (Windows) or the disk image (macOS).
+    pub path: PathBuf,
+    /// Its SHA-256 as checked against `SHA256SUMS.txt`, in hex.
+    pub sha256: String,
+}
+
+/// Where the downloaded installer for `version` waits in `downloads`.
+fn staged_path(target: &Install, downloads: &Path, version: &str) -> PathBuf {
+    match target {
+        Install::Setup(_) => downloads.join(format!("periscope-{version}-setup.exe")),
+        Install::Bundle(_) => downloads.join(format!("periscope-{version}.dmg")),
+    }
+}
+
+/// Saves the release `version`'s installer, already checked against
+/// `sha256`, in `downloads` until it is installed: by [`start_setup`] on
+/// Windows, by [`replace_bundle`] on macOS.
+pub fn stage(
     target: &Install,
     downloads: &Path,
     version: &str,
     download: &[u8],
-) -> anyhow::Result<()> {
-    match target {
-        Install::Setup(_) => {
-            fs::create_dir_all(downloads)
-                .with_context(|| format!("could not make {}", downloads.display()))?;
-            let path = setup_path(downloads, version);
-            fs::write(&path, download).with_context(|| format!("could not save {}", path.display()))
+    sha256: &str,
+) -> anyhow::Result<Staged> {
+    verify(download, sha256)?;
+    fs::create_dir_all(downloads)
+        .with_context(|| format!("could not make {}", downloads.display()))?;
+    let path = staged_path(target, downloads, version);
+    // Not a file someone else put there first.
+    let _ = fs::remove_file(&path);
+    fs::write(&path, download).with_context(|| format!("could not save {}", path.display()))?;
+    Ok(Staged {
+        version: version.to_string(),
+        path,
+        sha256: sha256.to_ascii_lowercase(),
+    })
+}
+
+/// Opens the staged file and checks its SHA-256 again. On Windows nobody
+/// can change, rename or delete it while the returned file is open.
+fn open_checked(staged: &Staged) -> anyhow::Result<fs::File> {
+    let path = &staged.path;
+    let mut file =
+        open_locked(path).with_context(|| format!("could not open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut chunk)
+            .with_context(|| format!("could not read {}", path.display()))?;
+        if read == 0 {
+            break;
         }
-        Install::Bundle(bundle) => install_bundle(bundle, download),
+        hasher.update(&chunk[..read]);
     }
+    check_hash(&hex(&hasher.finalize()), &staged.sha256)
+        .with_context(|| format!("{} changed after it was downloaded", path.display()))?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_locked(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Others may read it, as running it does, but not write or delete it.
+    const FILE_SHARE_READ: u32 = 0x1;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+fn open_locked(path: &Path) -> std::io::Result<fs::File> {
+    fs::File::open(path)
+}
+
+/// Reads the staged file, checking that it is still what was downloaded.
+fn read_checked(staged: &Staged) -> anyhow::Result<Vec<u8>> {
+    let bytes = fs::read(&staged.path)
+        .with_context(|| format!("could not read {}", staged.path.display()))?;
+    verify(&bytes, &staged.sha256)
+        .with_context(|| format!("{} changed after it was downloaded", staged.path.display()))?;
+    Ok(bytes)
+}
+
+/// macOS: replaces `bundle` with the app on the staged disk image.
+pub fn replace_bundle(bundle: &Path, staged: &Staged) -> anyhow::Result<()> {
+    let dmg = read_checked(staged)?;
+    install_bundle(bundle, &dmg)
 }
 
 /// Deletes what an earlier update left behind. Errors are ignored: the
 /// setup that started this process may still be running.
 pub fn cleanup(target: &Install, downloads: &Path) {
-    match target {
-        Install::Setup(_) => {
-            for entry in fs::read_dir(downloads).into_iter().flatten().flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("periscope-") && name.ends_with("-setup.exe") {
-                    let _ = fs::remove_file(entry.path());
-                }
-            }
+    let suffix = match target {
+        Install::Setup(_) => "-setup.exe",
+        Install::Bundle(_) => ".dmg",
+    };
+    for entry in fs::read_dir(downloads).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("periscope-") && name.ends_with(suffix) {
+            let _ = fs::remove_file(entry.path());
         }
-        Install::Bundle(bundle) => {
-            if let Some(parent) = bundle.parent() {
-                let _ = fs::remove_dir_all(parent.join(OLD_BUNDLE));
-                let _ = fs::remove_dir_all(parent.join(STAGING));
-            }
-        }
+    }
+    if let Install::Bundle(bundle) = target
+        && let Some(parent) = bundle.parent()
+    {
+        let _ = fs::remove_dir_all(parent.join(OLD_BUNDLE));
+        let _ = fs::remove_dir_all(parent.join(STAGING));
     }
 }
 
@@ -134,17 +213,19 @@ pub enum Show {
     Nothing,
 }
 
-/// Runs the downloaded setup for `version` without waiting for it. It
-/// replaces this program, so the caller quits, or waits to be stopped.
-pub fn start_setup(downloads: &Path, version: &str, show: Show) -> anyhow::Result<Child> {
-    let path = setup_path(downloads, version);
-    Command::new(&path)
+/// Runs the staged setup without waiting for it, after checking that it
+/// is still what was downloaded. It replaces this program, so the caller
+/// quits, or waits to be stopped.
+pub fn start_setup(staged: &Staged, show: Show) -> anyhow::Result<Child> {
+    // Held open until it runs, so it cannot be swapped after the check.
+    let _checked = open_checked(staged)?;
+    Command::new(&staged.path)
         .args(setup_args(show))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .with_context(|| format!("could not start {}", path.display()))
+        .with_context(|| format!("could not start {}", staged.path.display()))
 }
 
 /// The setup's command line. It keeps the folder and tasks of the installed
@@ -166,18 +247,21 @@ fn setup_args(show: Show) -> Vec<&'static str> {
     args
 }
 
-/// Starts the new version of the viewer, after [`install`]; the caller then
-/// quits. On Windows this runs the setup, which installs it and then starts
-/// the viewer; on macOS the bundle is already replaced.
-pub fn relaunch(target: &Install, downloads: &Path, version: &str) -> anyhow::Result<()> {
+/// Installs the staged version of the viewer and starts it; the caller
+/// then quits. On Windows this runs the setup, which installs it and then
+/// starts the viewer; on macOS the bundle is replaced, then opened.
+pub fn relaunch(target: &Install, staged: &Staged) -> anyhow::Result<()> {
     match target {
-        Install::Setup(_) => start_setup(downloads, version, Show::Relaunch).map(drop),
-        Install::Bundle(bundle) => Command::new("open")
-            .arg("-n")
-            .arg(bundle)
-            .spawn()
-            .map(drop)
-            .context("could not start the new version"),
+        Install::Setup(_) => start_setup(staged, Show::Relaunch).map(drop),
+        Install::Bundle(bundle) => {
+            replace_bundle(bundle, staged)?;
+            Command::new("open")
+                .arg("-n")
+                .arg(bundle)
+                .spawn()
+                .map(drop)
+                .context("could not start the new version")
+        }
     }
 }
 
@@ -339,17 +423,79 @@ mod tests {
         }
     }
 
+    fn sha256(bytes: &[u8]) -> String {
+        hex(&Sha256::digest(bytes))
+    }
+
     #[test]
     fn the_setup_is_saved_and_cleaned_up_later() {
         let downloads = tempfile::tempdir().unwrap();
         let target = Install::Setup(downloads.path().to_path_buf());
-        install(&target, downloads.path(), "9.9.9", b"setup").unwrap();
-        assert_eq!(
-            fs::read(setup_path(downloads.path(), "9.9.9")).unwrap(),
-            b"setup"
-        );
+        let staged = stage(
+            &target,
+            downloads.path(),
+            "9.9.9",
+            b"setup",
+            &sha256(b"setup"),
+        )
+        .unwrap();
+        assert_eq!(staged.path, staged_path(&target, downloads.path(), "9.9.9"));
+        assert_eq!(fs::read(&staged.path).unwrap(), b"setup");
         cleanup(&target, downloads.path());
-        assert!(!setup_path(downloads.path(), "9.9.9").exists());
+        assert!(!staged.path.exists());
+    }
+
+    #[test]
+    fn a_download_that_does_not_match_is_not_saved() {
+        let downloads = tempfile::tempdir().unwrap();
+        let target = Install::Setup(downloads.path().to_path_buf());
+        assert!(
+            stage(
+                &target,
+                downloads.path(),
+                "9.9.9",
+                b"setup",
+                &sha256(b"other")
+            )
+            .is_err()
+        );
+        assert!(!staged_path(&target, downloads.path(), "9.9.9").exists());
+    }
+
+    #[test]
+    fn a_setup_changed_after_the_download_is_not_run() {
+        let downloads = tempfile::tempdir().unwrap();
+        let target = Install::Setup(downloads.path().to_path_buf());
+        let staged = stage(
+            &target,
+            downloads.path(),
+            "9.9.9",
+            b"setup",
+            &sha256(b"setup"),
+        )
+        .unwrap();
+        fs::write(&staged.path, b"something else").unwrap();
+        let err = start_setup(&staged, Show::Nothing).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed after it was downloaded"),
+            "{err:#}"
+        );
+        assert!(read_checked(&staged).is_err());
+        assert!(replace_bundle(Path::new("periscope.app"), &staged).is_err());
+    }
+
+    /// The check holds the file open while the setup starts; that must not
+    /// stop it from starting. This test's own program stands in for it.
+    #[cfg(windows)]
+    #[test]
+    fn a_checked_setup_starts() {
+        let downloads = tempfile::tempdir().unwrap();
+        let target = Install::Setup(downloads.path().to_path_buf());
+        let exe = fs::read(std::env::current_exe().unwrap()).unwrap();
+        let staged = stage(&target, downloads.path(), "9.9.9", &exe, &sha256(&exe)).unwrap();
+        // The setup's switches pick no test here, so it runs none.
+        let mut child = start_setup(&staged, Show::Nothing).unwrap();
+        assert!(child.wait().unwrap().success());
     }
 
     /// A disk image like the release's, made with hdiutil.
@@ -388,20 +534,37 @@ mod tests {
         .unwrap();
 
         let target = Install::Bundle(bundle.clone());
-        assert!(install(&target, dir, "9.9.9", b"not a disk image").is_err());
+        let downloads = dir.join("downloads");
+        let bad = stage(
+            &target,
+            &downloads,
+            "9.9.8",
+            b"not a disk image",
+            &sha256(b"not a disk image"),
+        )
+        .unwrap();
+        assert!(replace_bundle(&bundle, &bad).is_err());
         assert_eq!(
             fs::read(bundle.join("Contents/Info.plist")).unwrap(),
             b"old"
         );
 
-        install(&target, dir, "9.9.9", &fs::read(&dmg).unwrap()).unwrap();
+        let image = fs::read(&dmg).unwrap();
+        let staged = stage(&target, &downloads, "9.9.9", &image, &sha256(&image)).unwrap();
+        // Staging leaves the bundle as it is.
+        assert_eq!(
+            fs::read(bundle.join("Contents/Info.plist")).unwrap(),
+            b"old"
+        );
+        replace_bundle(&bundle, &staged).unwrap();
         let bin = bundle.join("Contents/MacOS/periscope");
         assert_eq!(fs::read(&bin).unwrap(), b"new bin");
         let mode = fs::metadata(&bin).unwrap().permissions().mode();
         assert_eq!(mode & 0o111, 0o111, "executable bit");
         assert!(dir.join(OLD_BUNDLE).is_dir());
         assert!(!dir.join(STAGING).exists());
-        cleanup(&target, dir);
+        cleanup(&target, &downloads);
         assert!(!dir.join(OLD_BUNDLE).exists());
+        assert!(!staged.path.exists());
     }
 }

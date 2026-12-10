@@ -1,9 +1,11 @@
 //! Updates from the project's GitHub releases.
 //!
 //! [`check_now`] asks GitHub for the latest release. If it is newer,
-//! [`download_and_install`] downloads the installer for this platform
-//! (Windows setup exe, macOS disk image), checks it against the release's
-//! `SHA256SUMS.txt`, and installs it (see [`install`]).
+//! [`download`] downloads the installer for this platform (Windows setup
+//! exe, macOS disk image), checks it against the release's
+//! `SHA256SUMS.txt`, and saves it. It is installed later, when nothing is
+//! in the way, after its checksum is checked again (see [`install`]). Only
+//! https is used, redirects included.
 //!
 //! Only copies put in place by the installer update themselves; others only
 //! say that there is a new version. Everything here blocks, so callers run
@@ -20,7 +22,7 @@ use anyhow::{Context, anyhow, bail};
 use semver::Version;
 
 pub use github::Release;
-pub use install::Install;
+pub use install::{Install, Staged};
 
 /// How often a program that keeps running asks again.
 pub const RECHECK: Duration = Duration::from_secs(6 * 60 * 60);
@@ -65,6 +67,8 @@ fn agent() -> ureq::Agent {
         .tls_config(tls)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_global(Some(Duration::from_secs(300)))
+        // Redirects too: a download must not fall back to plain http.
+        .https_only(true)
         .user_agent(concat!("periscope/", env!("CARGO_PKG_VERSION")))
         .build()
         .into()
@@ -92,15 +96,15 @@ pub fn check_now(current: &Version) -> anyhow::Result<Option<Release>> {
     github::parse_latest(&body, current, github::asset_suffixes())
 }
 
-/// Downloads `release`'s installer and checksums, checks them, and installs
-/// over `target`, keeping a Windows setup in `downloads`. `progress` gets
-/// the bytes downloaded so far and the total.
-pub fn download_and_install(
+/// Downloads `release`'s installer and checksums, checks them, and saves
+/// the installer in `downloads` until it is installed over `target`.
+/// `progress` gets the bytes downloaded so far and the total.
+pub fn download(
     release: &Release,
     target: &Install,
     downloads: &Path,
     mut progress: impl FnMut(u64, u64),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Staged> {
     let agent = agent();
     let sums = agent
         .get(&release.sums_url)
@@ -140,8 +144,13 @@ pub fn download_and_install(
         progress(bytes.len() as u64, total);
     }
 
-    install::verify(&bytes, &expected)?;
-    install::install(target, downloads, &release.version.to_string(), &bytes)
+    install::stage(
+        target,
+        downloads,
+        &release.version.to_string(),
+        &bytes,
+        &expected,
+    )
 }
 
 /// `--update` on the command line: check, and install if newer. `program`
@@ -161,18 +170,18 @@ pub fn update_cli(program: &str) -> anyhow::Result<()> {
     let downloads = user_downloads();
     install::cleanup(&target, &downloads);
     println!("Downloading {}...", release.asset.name);
-    download_and_install(&release, &target, &downloads, |_, _| {})?;
-    match target {
+    let staged = download(&release, &target, &downloads, |_, _| {})?;
+    match &target {
         Install::Setup(_) => {
             // The setup replaces this program, so it runs after we exit.
-            install::start_setup(
-                &downloads,
-                &release.version.to_string(),
-                install::Show::Progress,
-            )?;
+            install::start_setup(&staged, install::Show::Progress)?;
             println!("The installer is installing {}.", release.version);
         }
-        Install::Bundle(_) => println!("Installed {}.", release.version),
+        Install::Bundle(bundle) => {
+            install::replace_bundle(bundle, &staged)?;
+            let _ = std::fs::remove_file(&staged.path);
+            println!("Installed {}.", release.version);
+        }
     }
     Ok(())
 }

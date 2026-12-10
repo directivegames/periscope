@@ -7,12 +7,14 @@
 ;
 ; It installs for all users into Program Files, so it needs administrator
 ; rights: the service runs periscope-host.exe as SYSTEM, so only
-; administrators may change it. Keep AppId: a new setup finds and replaces
-; the install by it.
+; administrators may change it. For that reason the folder cannot be
+; chosen: another folder would not be protected like Program Files. Keep
+; AppId: a new setup finds and replaces the install by it.
 ;
 ; The "service" task runs `periscope-host service install` on a first
 ; install. An update stops the service while it replaces the files and
-; starts it again; uninstalling runs `periscope-host service uninstall`.
+; starts it again, also when the setup fails or is cancelled; uninstalling
+; runs `periscope-host service uninstall`.
 ;
 ; periscope updates itself by running a newer setup with /SILENT or
 ; /VERYSILENT (crates/periscope-update/src/install.rs). From the viewer it
@@ -51,7 +53,8 @@ VersionInfoDescription=Periscope Setup
 DefaultDirName={autopf}\periscope
 DefaultGroupName=Periscope
 DisableProgramGroupPage=yes
-DisableDirPage=auto
+; Always Program Files, which only administrators can change.
+DisableDirPage=yes
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -99,6 +102,8 @@ Type: dirifempty; Name: "{app}"
 var
   HadService: Boolean;
   WasInstalled: Boolean;
+  { Whether the service was started again after PrepareToInstall stopped it. }
+  ServiceStarted: Boolean;
 
 function RunHidden(const Filename, Params: String): Integer;
 var
@@ -141,12 +146,18 @@ begin
   end;
 end;
 
+procedure StartService;
+begin
+  RunHidden(ExpandConstant('{sys}\net.exe'), 'start periscope');
+  ServiceStarted := True;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep <> ssPostInstall then
     exit;
   if HadService then
-    RunHidden(ExpandConstant('{sys}\net.exe'), 'start periscope')
+    StartService
   { A silent update keeps the tasks of the first install; it must not
     bring back a service someone removed. }
   else if WizardIsTaskSelected('service') and not (WasInstalled and WizardSilent) then
@@ -155,6 +166,14 @@ begin
       SuppressibleMsgBox('Could not install the Periscope service. Run "periscope-host service install" in an administrator prompt to see why.',
         mbError, MB_OK, IDOK);
   end;
+end;
+
+{ A setup that failed or was cancelled after stopping the service starts
+  it again, so the old version keeps running. }
+procedure DeinitializeSetup;
+begin
+  if HadService and not ServiceStarted then
+    StartService;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

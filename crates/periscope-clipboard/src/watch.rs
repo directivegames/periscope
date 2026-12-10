@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use periscope_core::clipboard::{ClipboardSync, MAX_IMAGE_LEN, MAX_TEXT_LEN, Snapshot};
 
-use crate::Clip;
+use crate::{Clip, say, say_err};
 
 /// How often to look for a new copy.
 const POLL: Duration = Duration::from_millis(250);
@@ -22,7 +22,7 @@ pub fn spawn(send: impl Fn(Clip) + Send + 'static) -> mpsc::Sender<Clip> {
         let mut clipboard = match arboard::Clipboard::new() {
             Ok(clipboard) => clipboard,
             Err(err) => {
-                eprintln!("Clipboard sharing is off: {err}");
+                say_err!("Clipboard sharing is off: {err}");
                 return;
             }
         };
@@ -32,29 +32,62 @@ pub fn spawn(send: impl Fn(Clip) + Send + 'static) -> mpsc::Sender<Clip> {
         loop {
             match rx.recv_timeout(POLL) {
                 Ok(clip) => {
-                    let what = clip.describe();
-                    match put(&mut clipboard, clip) {
-                        Ok(()) => println!("Clipboard: got {what}"),
-                        Err(err) => eprintln!("could not set the clipboard: {err:#}"),
+                    // Something copied here since the last look is newer,
+                    // so it is sent, and the other side's copy is dropped.
+                    if !send_local(&mut clipboard, &mut changes, &mut sync, &send) {
+                        put_remote(&mut clipboard, &mut changes, &mut sync, clip);
                     }
-                    changes.changed();
-                    sync.remote(read(&mut clipboard, false).0);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
-            if changes.changed() {
-                let (snapshot, clip) = read(&mut clipboard, true);
-                if sync.local(snapshot)
-                    && let Some(clip) = clip
-                {
-                    println!("Clipboard: sending {}", clip.describe());
-                    send(clip);
-                }
-            }
+            send_local(&mut clipboard, &mut changes, &mut sync, &send);
         }
     });
     tx
+}
+
+/// Sends what was copied here, if the clipboard changed and holds a new
+/// copy. Returns whether it did hold one, even one too big to send.
+fn send_local(
+    clipboard: &mut arboard::Clipboard,
+    changes: &mut Changes,
+    sync: &mut ClipboardSync,
+    send: &impl Fn(Clip),
+) -> bool {
+    if !changes.changed() {
+        return false;
+    }
+    let (snapshot, clip) = read(clipboard, true);
+    if !sync.local(snapshot) {
+        return false;
+    }
+    if let Some(clip) = clip {
+        let what = clip.describe();
+        send(clip);
+        say!("Clipboard: sent {what}");
+    }
+    true
+}
+
+/// Puts the other side's copy on the clipboard. Only when that worked is
+/// what the clipboard holds marked as the other side's, not to be sent
+/// back; otherwise it is still a local copy.
+fn put_remote(
+    clipboard: &mut arboard::Clipboard,
+    changes: &mut Changes,
+    sync: &mut ClipboardSync,
+    clip: Clip,
+) {
+    let what = clip.describe();
+    match put(clipboard, clip) {
+        Ok(()) => {
+            changes.changed();
+            sync.remote(read(clipboard, false).0);
+            say!("Clipboard: got {what}");
+        }
+        Err(err) => say_err!("Clipboard: could not set the clipboard: {err:#}"),
+    }
 }
 
 /// What the clipboard holds, and, if `content`, what to send for it: none
@@ -82,14 +115,14 @@ fn read(clipboard: &mut arboard::Clipboard, content: bool) -> (Snapshot, Option<
             match png(&image) {
                 Ok(png) if png.len() as u64 <= MAX_IMAGE_LEN => Some(Clip::Image(png)),
                 Ok(png) => {
-                    eprintln!(
+                    say_err!(
                         "Clipboard: the image is too big to share ({} MB)",
                         png.len() / (1024 * 1024)
                     );
                     None
                 }
                 Err(err) => {
-                    eprintln!("Clipboard: could not read the image: {err:#}");
+                    say_err!("Clipboard: could not read the image: {err:#}");
                     None
                 }
             }
