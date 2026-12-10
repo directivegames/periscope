@@ -71,7 +71,10 @@ pub fn agent_plist(label: &str, args: &[String], log: &str) -> String {
 pub fn program_arguments(plist: &str) -> Option<Vec<String>> {
     let start = plist.find("<key>ProgramArguments</key>")?;
     let rest = &plist[start..];
-    let array = &rest[rest.find("<array>")? + "<array>".len()..rest.find("</array>")?];
+    // The end is looked for after the start, so a damaged file cannot
+    // make the slice run backwards.
+    let rest = &rest[rest.find("<array>")? + "<array>".len()..];
+    let array = &rest[..rest.find("</array>")?];
     let mut args = Vec::new();
     let mut remaining = array;
     while let Some(open) = remaining.find("<string>") {
@@ -190,6 +193,12 @@ mod tests {
             program_arguments("<key>ProgramArguments</key>\n<array>\n</array>"),
             None
         );
+    }
+
+    #[test]
+    fn a_damaged_file_with_the_array_end_first_reads_as_none() {
+        let text = "<key>ProgramArguments</key></array><string>x</string><array>";
+        assert_eq!(program_arguments(text), None);
     }
 
     #[test]

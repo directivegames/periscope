@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
+use crate::files;
 use crate::identity::Fingerprint;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,18 +26,9 @@ pub struct TrustStore {
 impl TrustStore {
     /// Loads the store, or starts an empty one if the file is not there.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let peers = match std::fs::read_to_string(path) {
-            Ok(text) => {
-                parse(&text).with_context(|| format!("could not read {}", path.display()))?
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(err) => {
-                return Err(err).with_context(|| format!("could not read {}", path.display()));
-            }
-        };
         Ok(Self {
             path: path.to_path_buf(),
-            peers,
+            peers: read(path)?,
         })
     }
 
@@ -52,42 +44,59 @@ impl TrustStore {
     pub fn add(&mut self, fingerprint: Fingerprint, name: &str) -> anyhow::Result<()> {
         // A name is one line; anything else would break the file.
         let name: String = name.chars().filter(|c| !c.is_control()).collect();
-        match self.peers.iter_mut().find(|p| p.fingerprint == fingerprint) {
-            Some(peer) => peer.name = name,
-            None => self.peers.push(Peer { fingerprint, name }),
-        }
-        self.save()
+        self.change(|peers| {
+            match peers.iter_mut().find(|p| p.fingerprint == fingerprint) {
+                Some(peer) => peer.name = name,
+                None => peers.push(Peer { fingerprint, name }),
+            }
+            true
+        })
     }
 
     /// Forgets one peer and saves. Returns whether it was there.
     pub fn remove(&mut self, fingerprint: Fingerprint) -> anyhow::Result<bool> {
-        let before = self.peers.len();
-        self.peers.retain(|p| p.fingerprint != fingerprint);
-        if self.peers.len() == before {
-            return Ok(false);
-        }
-        self.save()?;
-        Ok(true)
+        let mut found = false;
+        self.change(|peers| {
+            let before = peers.len();
+            peers.retain(|p| p.fingerprint != fingerprint);
+            found = peers.len() != before;
+            found
+        })?;
+        Ok(found)
     }
 
     /// Forgets every peer and saves.
     pub fn clear(&mut self) -> anyhow::Result<()> {
-        self.peers.clear();
-        self.save()
+        self.change(|peers| {
+            peers.clear();
+            true
+        })
     }
 
-    fn save(&self) -> anyhow::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("could not create {}", dir.display()))?;
+    /// Applies `change` to the peers in the file as it is now, not as it was
+    /// loaded, so another process's pairings are kept. `change` returns
+    /// whether it changed anything worth saving.
+    fn change(&mut self, change: impl FnOnce(&mut Vec<Peer>) -> bool) -> anyhow::Result<()> {
+        let _lock = files::lock(&self.path)?;
+        let mut peers = read(&self.path)?;
+        if change(&mut peers) {
+            let text: String = peers
+                .iter()
+                .map(|p| format!("{} {}\n", p.fingerprint.to_hex(), p.name))
+                .collect();
+            files::write_atomic(&self.path, text.as_bytes())?;
         }
-        let text: String = self
-            .peers
-            .iter()
-            .map(|p| format!("{} {}\n", p.fingerprint.to_hex(), p.name))
-            .collect();
-        std::fs::write(&self.path, text)
-            .with_context(|| format!("could not write {}", self.path.display()))
+        self.peers = peers;
+        Ok(())
+    }
+}
+
+/// The peers in the file at `path`, or none if it is not there.
+fn read(path: &Path) -> anyhow::Result<Vec<Peer>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse(&text).with_context(|| format!("could not read {}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err).with_context(|| format!("could not read {}", path.display())),
     }
 }
 
@@ -148,6 +157,28 @@ mod tests {
         store.add(b, "desk").unwrap();
         assert!(store.remove(a).unwrap());
         assert!(!store.remove(a).unwrap());
+        let store = TrustStore::load(&path).unwrap();
+        assert!(store.get(a).is_none());
+        assert!(store.get(b).is_some());
+    }
+
+    #[test]
+    fn two_stores_on_one_file_keep_each_others_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trusted.txt");
+        let (a, b) = (Fingerprint::of(b"a"), Fingerprint::of(b"b"));
+        let mut first = TrustStore::load(&path).unwrap();
+        let mut second = TrustStore::load(&path).unwrap();
+        first.add(a, "laptop").unwrap();
+        second.add(b, "desk").unwrap();
+        // The second store also learns of the first one's peer.
+        assert!(second.get(a).is_some());
+        let store = TrustStore::load(&path).unwrap();
+        assert_eq!(store.get(a).unwrap().name, "laptop");
+        assert_eq!(store.get(b).unwrap().name, "desk");
+
+        // Removing through the first store keeps the second one's peer.
+        assert!(first.remove(a).unwrap());
         let store = TrustStore::load(&path).unwrap();
         assert!(store.get(a).is_none());
         assert!(store.get(b).is_some());

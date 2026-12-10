@@ -11,6 +11,8 @@
 //! Once paired, each side keeps the other's fingerprint and later connections
 //! need no code.
 
+use std::time::{Duration, Instant};
+
 use anyhow::{Context, ensure};
 use ring::hmac;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
@@ -112,6 +114,64 @@ pub fn check_code(code: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Wrong codes allowed before the host changes its code and stops pairing
+/// for a while.
+pub const FAILURES_PER_CODE: u32 = 3;
+
+/// How long pairing stops the first time. Each time after, twice as long.
+pub const FIRST_LOCK: Duration = Duration::from_secs(30);
+
+/// The longest pairing stops for.
+pub const LONGEST_LOCK: Duration = Duration::from_secs(60 * 60);
+
+/// Stops someone on the network from guessing the host's six-digit code
+/// online. After every [`FAILURES_PER_CODE`] failed pairings the host
+/// changes its code and refuses to pair for a while, longer each time. A
+/// pairing that works starts over. The caller passes the time in.
+#[derive(Debug, Default)]
+pub struct Throttle {
+    /// Failed pairings since the code last changed.
+    failures: u32,
+    /// How many times pairing has stopped since the last success.
+    locks: u32,
+    locked_until: Option<Instant>,
+}
+
+impl Throttle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether the host may pair now. `Err` says how long until it may.
+    pub fn check(&self, now: Instant) -> Result<(), Duration> {
+        match self.locked_until {
+            Some(until) if until > now => Err(until - now),
+            _ => Ok(()),
+        }
+    }
+
+    /// Notes a pairing that failed or timed out. Returns true when the
+    /// host should change its code: pairing then stops for a while.
+    pub fn failed(&mut self, now: Instant) -> bool {
+        self.failures += 1;
+        if self.failures < FAILURES_PER_CODE {
+            return false;
+        }
+        self.failures = 0;
+        let lock = FIRST_LOCK
+            .saturating_mul(2u32.saturating_pow(self.locks))
+            .min(LONGEST_LOCK);
+        self.locks = self.locks.saturating_add(1);
+        self.locked_until = Some(now + lock);
+        true
+    }
+
+    /// Notes a pairing that worked, which starts everything over.
+    pub fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +233,82 @@ mod tests {
         // The host's own proof is not a valid viewer proof.
         assert!(host.verify(&host.proof()).is_err());
         assert!(viewer.verify(&viewer.proof()).is_err());
+    }
+
+    /// Fails three times at `now` and returns how long pairing stops.
+    fn three_failures(throttle: &mut Throttle, now: Instant) -> Duration {
+        assert!(!throttle.failed(now));
+        assert!(!throttle.failed(now));
+        assert!(throttle.failed(now), "the third failure changes the code");
+        throttle.check(now).unwrap_err()
+    }
+
+    #[test]
+    fn three_failures_change_the_code_and_stop_pairing_for_30_seconds() {
+        let mut throttle = Throttle::new();
+        let now = Instant::now();
+        throttle.check(now).unwrap();
+        assert!(!throttle.failed(now));
+        assert!(!throttle.failed(now));
+        // Two wrong codes do not stop pairing; the third does.
+        throttle.check(now).unwrap();
+        assert!(throttle.failed(now));
+        assert_eq!(throttle.check(now), Err(Duration::from_secs(30)));
+        assert_eq!(
+            throttle.check(now + Duration::from_secs(10)),
+            Err(Duration::from_secs(20))
+        );
+    }
+
+    #[test]
+    fn pairing_works_again_once_the_stop_is_over() {
+        let mut throttle = Throttle::new();
+        let now = Instant::now();
+        three_failures(&mut throttle, now);
+        assert!(throttle.check(now + FIRST_LOCK).is_ok());
+        assert!(
+            throttle
+                .check(now + FIRST_LOCK + Duration::from_secs(1))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_next_three_failures_stop_pairing_for_twice_as_long() {
+        let mut throttle = Throttle::new();
+        let mut now = Instant::now();
+        assert_eq!(three_failures(&mut throttle, now), Duration::from_secs(30));
+        now += Duration::from_secs(30);
+        assert_eq!(three_failures(&mut throttle, now), Duration::from_secs(60));
+        now += Duration::from_secs(60);
+        assert_eq!(three_failures(&mut throttle, now), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn pairing_never_stops_for_more_than_an_hour() {
+        let mut throttle = Throttle::new();
+        let mut now = Instant::now();
+        let mut longest = Duration::ZERO;
+        for _ in 0..40 {
+            let lock = three_failures(&mut throttle, now);
+            assert!(lock <= LONGEST_LOCK);
+            longest = longest.max(lock);
+            now += lock;
+        }
+        assert_eq!(longest, Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn a_pairing_that_works_starts_over() {
+        let mut throttle = Throttle::new();
+        let mut now = Instant::now();
+        three_failures(&mut throttle, now);
+        now += FIRST_LOCK;
+        assert!(!throttle.failed(now));
+        throttle.succeeded();
+        // The failure before the success does not count, and the next stop
+        // is the first one again.
+        assert_eq!(three_failures(&mut throttle, now), FIRST_LOCK);
     }
 
     #[test]

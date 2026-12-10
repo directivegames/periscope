@@ -7,6 +7,7 @@
 
 pub mod clipboard;
 pub mod cursor;
+pub mod files;
 pub mod h264;
 pub mod hosts;
 pub mod identity;

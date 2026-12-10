@@ -93,17 +93,34 @@ pub fn safe_path(path: &str) -> anyhow::Result<PathBuf> {
             !part.ends_with(['.', ' ']),
             "the file path {path:?} has a part that ends in a dot or space"
         );
-        let stem = part.split('.').next().unwrap_or(part).to_ascii_uppercase();
-        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-                && stem.len() == 4
-                && stem.as_bytes()[3].is_ascii_digit());
-        if device {
+        if is_device(part) {
             bail!("the file path {path:?} names a device");
         }
         out.push(part);
     }
     Ok(out)
+}
+
+/// Whether Windows takes the file name `part` as a device, such as `NUL`,
+/// `con.txt`, `NUL .txt` or `COM¹`. Windows ignores what follows the
+/// first dot, and spaces before it.
+fn is_device(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or(part)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix).is_some_and(|number| {
+            let mut chars = number.chars();
+            matches!(
+                (chars.next(), chars.next()),
+                (Some(digit), None) if digit.is_ascii_digit() || matches!(digit, '¹' | '²' | '³')
+            )
+        })
+    };
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
 }
 
 #[cfg(test)]
@@ -148,6 +165,9 @@ mod tests {
         assert!(safe_path("notes v2.txt").is_ok());
         assert!(safe_path("COM10.txt").is_ok());
         assert!(safe_path("console.log").is_ok());
+        assert!(safe_path("NUL x.txt").is_ok());
+        assert!(safe_path("COM¹¹").is_ok());
+        assert!(safe_path("COM⁴").is_ok());
     }
 
     #[test]
@@ -167,6 +187,13 @@ mod tests {
             "con.txt",
             "lpt1",
             "Com3.log",
+            "NUL .txt",
+            "con .log",
+            "aux  ",
+            "dir/prn   .txt",
+            "COM¹",
+            "lpt²",
+            "com³.txt",
             "trailing.",
             "trailing ",
             "bad\u{0}name",

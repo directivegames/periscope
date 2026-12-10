@@ -33,6 +33,11 @@ pub const REFRESH_SECS: u64 = 2;
 /// longer than [`REFRESH_SECS`], so a slow disk does not hide the session.
 pub const STALE_SECS: u64 = 30;
 
+/// How far in the future the file may be dated and still count. The host
+/// writes the time it reads, so a later date means the clock went back
+/// since, and the file would otherwise look current for as long.
+pub const FUTURE_SECS: u64 = 60;
+
 /// What the host sends to the viewer, measured over the last second.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SentStats {
@@ -167,6 +172,7 @@ impl LocalSession {
     /// The host has written it lately, so the session is still going.
     pub fn is_current(&self, now: u64) -> bool {
         now.saturating_sub(self.updated) <= STALE_SECS
+            && self.updated <= now.saturating_add(FUTURE_SECS)
     }
 
     /// The details under the name, such as
@@ -247,14 +253,7 @@ pub fn write(dir: &Path, session: &LocalSession) -> anyhow::Result<()> {
 /// Asks the host whose session file is in `dir` to end the session that
 /// started at `since`.
 pub fn request_end(dir: &Path, since: u64) -> anyhow::Result<()> {
-    write_file(
-        dir,
-        END_NAME,
-        &format!(
-            "since={since}
-"
-        ),
-    )
+    write_file(dir, END_NAME, &format!("since={since}\n"))
 }
 
 /// Someone asked to end the session that started at `since`. A request for
@@ -268,19 +267,7 @@ pub fn end_requested(dir: &Path, since: u64) -> bool {
 /// it writes a new file and renames it into place: it never writes through
 /// a file or link someone else left there.
 pub(crate) fn write_file(dir: &Path, name: &str, text: &str) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("could not make {}", dir.display()))?;
-    let temp = dir.join(format!("{name}.new"));
-    let _ = std::fs::remove_file(&temp);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .with_context(|| format!("could not write {}", temp.display()))?;
-    std::io::Write::write_all(&mut file, text.as_bytes())
-        .with_context(|| format!("could not write {}", temp.display()))?;
-    drop(file);
-    let path = dir.join(name);
-    std::fs::rename(&temp, &path).with_context(|| format!("could not write {}", path.display()))
+    crate::files::write_atomic(&dir.join(name), text.as_bytes())
 }
 
 /// Removes the session file and any request to end it from `dir`.
@@ -391,6 +378,18 @@ mod tests {
     }
 
     #[test]
+    fn a_file_dated_far_in_the_future_is_not_current() {
+        let s = session();
+        assert!(s.is_current(s.updated - FUTURE_SECS));
+        assert!(!s.is_current(s.updated - FUTURE_SECS - 1));
+        let far = LocalSession {
+            updated: u64::MAX,
+            ..session()
+        };
+        assert!(!far.is_current(1_720));
+    }
+
+    #[test]
     fn the_details_say_where_from_which_version_and_how_long() {
         let s = session();
         assert_eq!(
@@ -427,13 +426,16 @@ mod tests {
     }
 
     #[test]
-    fn writing_replaces_a_file_left_in_the_way() {
+    fn writing_leaves_only_the_session_file() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(format!("{FILE_NAME}.new")), "left here").unwrap();
         write(dir.path(), &session()).unwrap();
         let found = read(&[dir.path().to_path_buf()], 1_720).map(|(_, s)| s);
         assert_eq!(found, Some(session()));
-        assert!(!dir.path().join(format!("{FILE_NAME}.new")).exists());
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [FILE_NAME]);
     }
 
     #[test]

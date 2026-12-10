@@ -320,8 +320,8 @@ impl ControlMessage {
                 })
             }
             11 => ControlMessage::CursorPosition {
-                x: r.f32()?,
-                y: r.f32()?,
+                x: r.finite_f32()?,
+                y: r.finite_f32()?,
                 visible: r.bool()?,
             },
             12 => ControlMessage::Clipboard { text: r.string()? },
@@ -401,8 +401,8 @@ fn put_input(out: &mut Vec<u8>, event: &InputEvent) {
 fn read_input(r: &mut Reader) -> anyhow::Result<InputEvent> {
     Ok(match r.u8()? {
         0 => InputEvent::MouseMove {
-            x: r.f32()?,
-            y: r.f32()?,
+            x: r.finite_f32()?,
+            y: r.finite_f32()?,
         },
         1 => InputEvent::MouseButton {
             button: match r.u8()? {
@@ -414,8 +414,8 @@ fn read_input(r: &mut Reader) -> anyhow::Result<InputEvent> {
             pressed: r.bool()?,
         },
         2 => InputEvent::Scroll {
-            dx: r.f32()?,
-            dy: r.f32()?,
+            dx: r.finite_f32()?,
+            dy: r.finite_f32()?,
         },
         3 => InputEvent::Key {
             usage: r.u16()?,
@@ -457,6 +457,17 @@ impl Reader<'_> {
 
     fn f32(&mut self) -> anyhow::Result<f32> {
         Ok(f32::from_le_bytes(self.take()?))
+    }
+
+    /// A float that is a real number: NaN or infinity would reach the
+    /// mouse and the screen maths.
+    fn finite_f32(&mut self) -> anyhow::Result<f32> {
+        let value = self.f32()?;
+        ensure!(
+            value.is_finite(),
+            "{value} is not a number a message can carry"
+        );
+        Ok(value)
     }
 
     fn bytes(&mut self) -> anyhow::Result<Vec<u8>> {
@@ -572,6 +583,34 @@ mod tests {
                 encoder: String::new(),
             });
             assert!(ControlMessage::decode(&message.encode()[4..]).is_err());
+        }
+    }
+
+    #[test]
+    fn positions_and_scrolls_that_are_not_numbers_are_refused() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let messages = [
+                ControlMessage::Input(InputEvent::MouseMove { x: bad, y: 0.5 }),
+                ControlMessage::Input(InputEvent::MouseMove { x: 0.5, y: bad }),
+                ControlMessage::Input(InputEvent::Scroll { dx: bad, dy: 1.0 }),
+                ControlMessage::Input(InputEvent::Scroll { dx: 1.0, dy: bad }),
+                ControlMessage::CursorPosition {
+                    x: bad,
+                    y: 0.5,
+                    visible: true,
+                },
+                ControlMessage::CursorPosition {
+                    x: 0.5,
+                    y: bad,
+                    visible: true,
+                },
+            ];
+            for message in messages {
+                assert!(
+                    ControlMessage::decode(&message.encode()[4..]).is_err(),
+                    "{message:?} was accepted"
+                );
+            }
         }
     }
 

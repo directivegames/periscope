@@ -87,6 +87,7 @@ impl Permissions {
     /// The host has checked lately, so it is still running.
     pub fn is_current(&self, now: u64) -> bool {
         now.saturating_sub(self.checked) <= STALE_SECS
+            && self.checked <= now.saturating_add(crate::local_session::FUTURE_SECS)
     }
 
     /// What is missing, screen first.
@@ -168,6 +169,14 @@ mod tests {
         let checked = permissions(true, true);
         assert!(checked.is_current(1_000 + STALE_SECS));
         assert!(!checked.is_current(1_000 + STALE_SECS + 1));
+    }
+
+    #[test]
+    fn a_file_dated_far_in_the_future_is_out_of_date() {
+        let checked = permissions(true, true);
+        let future = crate::local_session::FUTURE_SECS;
+        assert!(checked.is_current(1_000 - future));
+        assert!(!checked.is_current(1_000 - future - 1));
     }
 
     #[test]

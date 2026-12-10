@@ -63,7 +63,9 @@ pub struct Pushed {
 #[derive(Debug)]
 pub struct Reassembler {
     current: Option<Partial>,
-    last_delivered: Option<u32>,
+    /// The newest frame delivered, skipped or given up on. Chunks of it and
+    /// of older frames are ignored.
+    finished: Option<u32>,
     /// True until a keyframe arrives: at the start, and after any loss.
     waiting_for_keyframe: bool,
 }
@@ -82,11 +84,17 @@ impl Default for Reassembler {
     }
 }
 
+/// Whether frame `a` comes after frame `b`. Ids wrap around, so this
+/// compares the distance between them, not the numbers.
+fn is_newer(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
+}
+
 impl Reassembler {
     pub fn new() -> Self {
         Self {
             current: None,
-            last_delivered: None,
+            finished: None,
             waiting_for_keyframe: true,
         }
     }
@@ -106,16 +114,23 @@ impl Reassembler {
         let mut pushed = Pushed::default();
 
         // A chunk of a frame already delivered or given up on.
-        if self.last_delivered.is_some_and(|last| id <= last)
-            || self.current.as_ref().is_some_and(|p| id < p.id)
+        if self.finished.is_some_and(|done| !is_newer(id, done))
+            || self.current.as_ref().is_some_and(|p| is_newer(p.id, id))
         {
             return Ok(pushed);
         }
 
         if self.current.as_ref().is_none_or(|p| p.id != id) {
-            // A newer frame started before the current one was complete.
-            if self.current.take().is_some() {
-                self.lost(&mut pushed);
+            // A newer frame started. The current one, if any, will not be
+            // complete, and frames between the two went missing whole.
+            let dropped = self.current.take();
+            let previous = dropped.as_ref().map(|p| p.id).or(self.finished);
+            let gap = previous.is_some_and(|prev| id != prev.wrapping_add(1));
+            if dropped.is_some() || gap {
+                // A lost frame we know nothing about, or a lost keyframe,
+                // may be the keyframe already asked for: ask again.
+                let maybe_keyframe = gap || dropped.as_ref().is_some_and(|p| p.keyframe);
+                self.lost(&mut pushed, keyframe, maybe_keyframe);
             }
             self.current = Some(Partial {
                 id,
@@ -139,14 +154,7 @@ impl Reassembler {
         }
 
         let partial = self.current.take().expect("set above");
-        // Whole frames can go missing without a trace except the gap in ids.
-        if self
-            .last_delivered
-            .is_some_and(|last| id != last.wrapping_add(1))
-        {
-            self.lost(&mut pushed);
-        }
-        self.last_delivered = Some(id);
+        self.finished = Some(id);
         if partial.keyframe {
             self.waiting_for_keyframe = false;
         }
@@ -161,9 +169,43 @@ impl Reassembler {
         Ok(pushed)
     }
 
-    fn lost(&mut self, pushed: &mut Pushed) {
+    /// Drops any frame in progress and skips frames until a keyframe, for a
+    /// viewer that had to throw away a frame it already had. The caller
+    /// asks the host for the keyframe.
+    pub fn skip_to_keyframe(&mut self) {
+        if let Some(partial) = self.current.take() {
+            self.finished = Some(partial.id);
+        }
         self.waiting_for_keyframe = true;
-        pushed.request_keyframe = true;
+    }
+
+    /// Gives up on a frame still missing chunks, and skips frames until a
+    /// keyframe. Returns true if there was one: the caller should then ask
+    /// the host for a keyframe. The viewer calls this when no datagram has
+    /// come for a while, so a lost last chunk on a still screen is noticed.
+    pub fn give_up_partial(&mut self) -> bool {
+        let Some(partial) = self.current.take() else {
+            return false;
+        };
+        self.finished = Some(partial.id);
+        self.waiting_for_keyframe = true;
+        true
+    }
+
+    /// Frames are being skipped until a keyframe arrives.
+    pub fn waiting_for_keyframe(&self) -> bool {
+        self.waiting_for_keyframe
+    }
+
+    /// Video was lost before a frame that is a keyframe if `next_is_keyframe`.
+    /// That keyframe is the recovery, so it does not ask for another. While
+    /// already waiting, it asks again only if the lost frame may have been
+    /// the keyframe asked for.
+    fn lost(&mut self, pushed: &mut Pushed, next_is_keyframe: bool, maybe_keyframe: bool) {
+        if !next_is_keyframe && (!self.waiting_for_keyframe || maybe_keyframe) {
+            pushed.request_keyframe = true;
+        }
+        self.waiting_for_keyframe = true;
     }
 }
 
@@ -236,9 +278,9 @@ mod tests {
         assert!(requested);
 
         let (frames, _) = feed(&mut r, &packetize(&frame(3, true, 300), 100).unwrap());
-        assert_eq!(frames.iter().map(|f| f.id).collect::<Vec<_>>(), [3]);
+        assert_eq!(ids(&frames), [3]);
         let (frames, _) = feed(&mut r, &packetize(&frame(4, false, 300), 100).unwrap());
-        assert_eq!(frames.iter().map(|f| f.id).collect::<Vec<_>>(), [4]);
+        assert_eq!(ids(&frames), [4]);
     }
 
     #[test]
@@ -258,6 +300,135 @@ mod tests {
         feed(&mut r, &packetize(&frame(1, true, 10), 100).unwrap());
         let (frames, requested) = feed(&mut r, &old[1..]);
         assert!(frames.is_empty() && !requested);
+    }
+
+    fn ids(frames: &[EncodedFrame]) -> Vec<u32> {
+        frames.iter().map(|f| f.id).collect()
+    }
+
+    #[test]
+    fn frame_ids_keep_working_across_the_wrap() {
+        let mut r = Reassembler::new();
+        let start = u32::MAX - 1;
+        let late = packetize(&frame(u32::MAX, false, 300), 100).unwrap();
+        let mut delivered = Vec::new();
+        for (id, key) in [(start, true), (u32::MAX, false), (0, false), (1, false)] {
+            let (frames, requested) = feed(&mut r, &packetize(&frame(id, key, 300), 100).unwrap());
+            assert!(!requested, "frame {id} asked for a keyframe");
+            delivered.extend(frames);
+        }
+        assert_eq!(ids(&delivered), [start, u32::MAX, 0, 1]);
+        // A repeated chunk from before the wrap is old, not new.
+        let (frames, requested) = feed(&mut r, &late[..1]);
+        assert!(frames.is_empty() && !requested);
+        let (frames, _) = feed(&mut r, &packetize(&frame(2, false, 10), 100).unwrap());
+        assert_eq!(ids(&frames), [2]);
+    }
+
+    #[test]
+    fn a_keyframe_after_a_gap_is_delivered_without_asking_for_another() {
+        let mut r = Reassembler::new();
+        feed(&mut r, &packetize(&frame(0, true, 10), 100).unwrap());
+        let (frames, requested) = feed(&mut r, &packetize(&frame(2, true, 10), 100).unwrap());
+        assert_eq!(ids(&frames), [2]);
+        assert!(!requested);
+        assert!(!r.waiting_for_keyframe());
+    }
+
+    #[test]
+    fn a_keyframe_after_a_lost_chunk_is_delivered_without_asking_for_another() {
+        let mut r = Reassembler::new();
+        feed(&mut r, &packetize(&frame(0, true, 10), 100).unwrap());
+        let mut lossy = packetize(&frame(1, false, 300), 100).unwrap();
+        lossy.pop();
+        feed(&mut r, &lossy);
+        let (frames, requested) = feed(&mut r, &packetize(&frame(2, true, 300), 100).unwrap());
+        assert_eq!(ids(&frames), [2]);
+        assert!(!requested);
+    }
+
+    #[test]
+    fn one_loss_asks_for_a_keyframe_once() {
+        let mut r = Reassembler::new();
+        feed(&mut r, &packetize(&frame(0, true, 10), 100).unwrap());
+        let mut lossy = packetize(&frame(1, false, 300), 100).unwrap();
+        lossy.pop();
+        feed(&mut r, &lossy);
+        // Frame 2's first chunk notices the loss, and its last must not
+        // ask again.
+        let chunks = packetize(&frame(2, false, 300), 100).unwrap();
+        let asks: Vec<bool> = chunks
+            .iter()
+            .map(|c| r.push(c).unwrap().request_keyframe)
+            .collect();
+        assert!(asks.len() > 1);
+        assert!(asks[0]);
+        assert!(asks[1..].iter().all(|ask| !ask));
+        // Later delta frames while waiting do not ask either.
+        let (_, requested) = feed(&mut r, &packetize(&frame(3, false, 10), 100).unwrap());
+        assert!(!requested);
+    }
+
+    #[test]
+    fn a_lost_keyframe_while_waiting_asks_again() {
+        let mut r = Reassembler::new();
+        feed(&mut r, &packetize(&frame(0, true, 10), 100).unwrap());
+        let (_, requested) = feed(&mut r, &packetize(&frame(2, false, 10), 100).unwrap());
+        assert!(requested);
+        // The keyframe that answers loses a chunk.
+        let mut lossy = packetize(&frame(3, true, 300), 100).unwrap();
+        lossy.pop();
+        feed(&mut r, &lossy);
+        let (frames, requested) = feed(&mut r, &packetize(&frame(4, false, 10), 100).unwrap());
+        assert!(frames.is_empty());
+        assert!(requested);
+    }
+
+    #[test]
+    fn skip_to_keyframe_drops_the_partial_frame_and_waits() {
+        let mut r = Reassembler::new();
+        feed(&mut r, &packetize(&frame(0, true, 10), 100).unwrap());
+        let chunks = packetize(&frame(1, false, 300), 100).unwrap();
+        feed(&mut r, &chunks[..2]);
+        r.skip_to_keyframe();
+        assert!(r.waiting_for_keyframe());
+        // The rest of frame 1 is ignored, and delta frames are skipped.
+        let (frames, requested) = feed(&mut r, &chunks[2..]);
+        assert!(frames.is_empty() && !requested);
+        let (frames, requested) = feed(&mut r, &packetize(&frame(2, false, 10), 100).unwrap());
+        assert!(frames.is_empty() && !requested);
+        let (frames, _) = feed(&mut r, &packetize(&frame(3, true, 10), 100).unwrap());
+        assert_eq!(ids(&frames), [3]);
+        assert!(!r.waiting_for_keyframe());
+    }
+
+    #[test]
+    fn give_up_partial_drops_a_frame_missing_its_last_chunk() {
+        let mut r = Reassembler::new();
+        feed(&mut r, &packetize(&frame(0, true, 10), 100).unwrap());
+        assert!(!r.give_up_partial(), "nothing is pending");
+        assert!(!r.waiting_for_keyframe());
+
+        let mut chunks = packetize(&frame(1, false, 300), 100).unwrap();
+        let last = chunks.pop().unwrap();
+        feed(&mut r, &chunks);
+        assert!(r.give_up_partial());
+        assert!(r.waiting_for_keyframe());
+        assert!(!r.give_up_partial(), "it was given up already");
+
+        // The last chunk arriving late does not bring frame 1 back.
+        let pushed = r.push(&last).unwrap();
+        assert!(pushed.frame.is_none() && !pushed.request_keyframe);
+        let (frames, _) = feed(&mut r, &packetize(&frame(2, true, 10), 100).unwrap());
+        assert_eq!(ids(&frames), [2]);
+    }
+
+    #[test]
+    fn a_new_reassembler_waits_for_a_keyframe() {
+        let mut r = Reassembler::new();
+        assert!(r.waiting_for_keyframe());
+        feed(&mut r, &packetize(&frame(0, true, 10), 100).unwrap());
+        assert!(!r.waiting_for_keyframe());
     }
 
     #[test]

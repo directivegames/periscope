@@ -114,16 +114,9 @@ impl RecentHosts {
     /// Loads the file, or starts empty if it is not there. Lines it cannot
     /// read are skipped: this is only a note, and losing one line is fine.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let hosts = match std::fs::read_to_string(path) {
-            Ok(text) => text.lines().filter_map(parse_recent).collect(),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(err) => {
-                return Err(err).with_context(|| format!("could not read {}", path.display()));
-            }
-        };
         Ok(Self {
             path: path.to_path_buf(),
-            hosts,
+            hosts: read_recent(path)?,
         })
     }
 
@@ -133,24 +126,24 @@ impl RecentHosts {
 
     /// Notes a connection, replacing the host's earlier one, and saves.
     pub fn record(&mut self, recent: Recent) -> anyhow::Result<()> {
-        self.hosts.retain(|h| h.fingerprint != recent.fingerprint);
-        self.hosts.push(recent);
-        self.save()
+        self.change(|hosts| {
+            hosts.retain(|h| h.fingerprint != recent.fingerprint);
+            hosts.push(recent);
+        })
     }
 
     /// Forgets a host and saves.
     pub fn forget(&mut self, fingerprint: Fingerprint) -> anyhow::Result<()> {
-        self.hosts.retain(|h| h.fingerprint != fingerprint);
-        self.save()
+        self.change(|hosts| hosts.retain(|h| h.fingerprint != fingerprint))
     }
 
-    fn save(&self) -> anyhow::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("could not create {}", dir.display()))?;
-        }
-        let text: String = self
-            .hosts
+    /// Applies `change` to the file as it is now, not as it was loaded, so
+    /// a connection another viewer noted is kept.
+    fn change(&mut self, change: impl FnOnce(&mut Vec<Recent>)) -> anyhow::Result<()> {
+        let _lock = crate::files::lock(&self.path)?;
+        let mut hosts = read_recent(&self.path)?;
+        change(&mut hosts);
+        let text: String = hosts
             .iter()
             .map(|h| {
                 format!(
@@ -162,8 +155,17 @@ impl RecentHosts {
                 )
             })
             .collect();
-        std::fs::write(&self.path, text)
-            .with_context(|| format!("could not write {}", self.path.display()))
+        crate::files::write_atomic(&self.path, text.as_bytes())?;
+        self.hosts = hosts;
+        Ok(())
+    }
+}
+
+fn read_recent(path: &Path) -> anyhow::Result<Vec<Recent>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text.lines().filter_map(parse_recent).collect()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err).with_context(|| format!("could not read {}", path.display())),
     }
 }
 
@@ -555,6 +557,24 @@ mod tests {
         // A damaged line is skipped, not an error.
         std::fs::write(&path, "nonsense\n").unwrap();
         assert!(RecentHosts::load(&path).unwrap().hosts().is_empty());
+    }
+
+    #[test]
+    fn two_viewers_noting_connections_keep_each_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recent-hosts.txt");
+        let mut first = RecentHosts::load(&path).unwrap();
+        let mut second = RecentHosts::load(&path).unwrap();
+        let recent = |n| Recent {
+            fingerprint: fp(n),
+            addr: addr(20),
+            used: 100,
+            screens: 1,
+        };
+        first.record(recent(1)).unwrap();
+        second.record(recent(2)).unwrap();
+        assert_eq!(RecentHosts::load(&path).unwrap().hosts().len(), 2);
+        assert_eq!(second.hosts().len(), 2);
     }
 
     #[test]
