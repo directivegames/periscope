@@ -15,6 +15,8 @@ use crate::zero_copy::{GpuPicture, Target};
 /// A decoded picture: in memory, or in a texture the window can draw.
 pub enum Picture {
     Memory(Nv12),
+    /// Made only where pictures can stay on the GPU (Windows, for now).
+    #[cfg_attr(not(windows), allow(dead_code))]
     Gpu(GpuPicture),
 }
 
