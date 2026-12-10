@@ -2,6 +2,12 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## 0.7.0 (2026-12-10)
+
+- Smoother video on Windows viewers: decoded pictures stay on the GPU instead of being copied through memory. At 4K this cuts decoding from about 16 ms a frame to about 1 ms. If the GPUs do not match, or anything fails, the viewer copies through memory as before.
+- The host sends video no larger than the viewer's window. A 4K screen in a smaller window costs less to encode, send and decode. A resize takes effect once the window stops changing for a moment.
+- This version works with 0.6.0 and 0.5.0, but fitting the video to the window needs 0.7.0 on both computers.
+
 ## 0.6.0 (2026-12-10)
 
 - Fixes from a review of the whole code. This version works with 0.5.0, so the two computers can be updated one at a time.
