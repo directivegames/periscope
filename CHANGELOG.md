@@ -2,6 +2,12 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## 0.8.0 (2026-12-10)
+
+- Video copes with a poor network, such as Wi-Fi. The host adds a little repair data to each frame, so the viewer rebuilds a lost piece instead of waiting for a whole new picture. With 2 in 100 packets lost, video went from 6–18 to 43–48 frames per second. This costs about 12% more bitrate, and needs 0.8.0 on both computers.
+- The stats overlay shows how many losses were repaired.
+- Files copied on another computer paste in Windows Explorer. Before, Explorer pasted the file copied on Windows before them.
+
 ## 0.7.0 (2026-12-10)
 
 - Smoother video on Windows viewers: decoded pictures stay on the GPU instead of being copied through memory. At 4K this cuts decoding from about 16 ms a frame to about 1 ms. If the GPUs do not match, or anything fails, the viewer copies through memory as before.
