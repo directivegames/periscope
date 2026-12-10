@@ -40,6 +40,7 @@ mod overlay;
 mod service;
 mod update;
 mod window;
+mod zero_copy;
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -418,7 +419,8 @@ fn wait_for_picture(
         let left = until.saturating_duration_since(std::time::Instant::now());
         match rx.recv_timeout(left) {
             Ok(net::Event::Frame) => {
-                let taken = latest.take();
+                // A snapshot has no window, so its pictures are in memory.
+                let taken = latest.take().and_then(decode::Picture::into_memory);
                 if !switching && frame.is_none() && taken.is_some() {
                     frame = taken;
                     pointer_deadline = Some(std::time::Instant::now() + Duration::from_millis(300));

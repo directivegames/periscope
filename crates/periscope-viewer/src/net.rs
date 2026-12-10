@@ -14,12 +14,13 @@ use periscope_core::stats::{self, Totals, ViewerStats};
 use periscope_core::trust::TrustStore;
 use periscope_core::video::{EncodedFrame, Reassembler};
 use periscope_core::wire::{self, ControlMessage, CursorImage, HostStats, InputEvent, ScreenInfo};
-use periscope_core::yuv::Nv12;
 use periscope_core::{ALPN, PROTOCOL_VERSION};
 use tokio::sync::mpsc;
 
+use crate::zero_copy::Target;
+
 /// A decoded frame, ready to draw.
-pub type Frame = Nv12;
+pub type Frame = crate::decode::Picture;
 
 /// What the network side tells the window.
 #[derive(Debug)]
@@ -797,7 +798,7 @@ fn decode(
     collected: Arc<Mutex<Collected>>,
     mut software: bool,
 ) {
-    let open = |software: bool| match crate::decode::open(software) {
+    let open = |software: bool| match crate::decode::open(software, latest.target()) {
         Ok((decoder, name)) => {
             say!("Video: {name}");
             collected.lock().unwrap().decoder = name;
@@ -823,7 +824,7 @@ fn decode(
                 {
                     let mut collected = collected.lock().unwrap();
                     collected.decoded.add(frame.data.len(), started.elapsed());
-                    collected.size = (picture.width, picture.height);
+                    collected.size = picture.size();
                 }
                 if latest.put(frame.id, picture) {
                     notify(Event::Frame);
@@ -856,6 +857,8 @@ fn decode(
 #[derive(Default)]
 pub struct Latest {
     inner: Mutex<LatestInner>,
+    /// Where the window says it can take pictures that stay on the GPU.
+    target: Arc<Target>,
 }
 
 #[derive(Default)]
@@ -866,6 +869,11 @@ struct LatestInner {
 }
 
 impl Latest {
+    /// Where the window publishes its GPU, for the decoder.
+    pub fn target(&self) -> Arc<Target> {
+        self.target.clone()
+    }
+
     /// Takes the newest picture, if there is one not taken yet.
     pub fn take(&self) -> Option<Frame> {
         self.inner.lock().unwrap().picture.take().map(|(_, p)| p)
@@ -1016,7 +1024,12 @@ mod tests {
     use super::*;
 
     fn picture() -> Frame {
-        Frame::from_i420(2, 2, (&[0; 4], &[128], &[128]), (2, 1, 1))
+        Frame::Memory(periscope_core::yuv::Nv12::from_i420(
+            2,
+            2,
+            (&[0; 4], &[128], &[128]),
+            (2, 1, 1),
+        ))
     }
 
     #[test]

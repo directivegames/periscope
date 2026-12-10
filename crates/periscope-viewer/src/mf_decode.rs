@@ -1,18 +1,23 @@
 //! H.264 decoding on the GPU through Media Foundation and DXVA.
 //!
 //! Windows' own H.264 decoder uses the GPU's video decoder when it is given
-//! a D3D11 device. It hands back NV12 textures; each picture is copied to
-//! memory once and drawn by the window, which turns NV12 into colour in its
-//! shader.
+//! a D3D11 device. It hands back NV12 textures. Each picture is copied to a
+//! texture the window can draw (see `zero_copy`), or to memory where it
+//! cannot. The window turns NV12 into colour in its shader.
+//!
+//! The decoder uses the GPU that Windows calls high-performance, as wgpu
+//! does, so on a computer with two GPUs both use the same one.
 
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, bail};
 use periscope_core::yuv::Nv12;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
@@ -20,7 +25,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter, IDXGIDevice,
+    IDXGIFactory6,
+};
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MSH264DecoderMFT, IMF2DBuffer2, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFTransform,
     MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
@@ -36,7 +44,8 @@ use windows::Win32::System::Com::{
 };
 use windows::core::Interface;
 
-use crate::decode::Decoder;
+use crate::decode::{Decoder, Picture};
+use crate::zero_copy::{Exporter, Target};
 
 pub struct MfDecoder {
     transform: IMFTransform,
@@ -45,6 +54,8 @@ pub struct MfDecoder {
     adapter: String,
     /// A CPU-readable copy of the decoder's texture.
     staging: Option<(ID3D11Texture2D, u32, u32)>,
+    /// Shares pictures with the window, where it can take them.
+    exporter: Option<Exporter>,
     /// The decoded size (rounded up to whole macroblocks), and the part of
     /// it that is the picture: where it starts and its size.
     coded: (u32, u32),
@@ -55,7 +66,7 @@ pub struct MfDecoder {
 }
 
 impl MfDecoder {
-    pub fn new() -> anyhow::Result<Self> {
+    pub fn new(target: Arc<Target>) -> anyhow::Result<Self> {
         unsafe {
             // An error means COM is already set up on this thread.
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -90,12 +101,14 @@ impl MfDecoder {
             transform.SetInputType(0, &input, 0)?;
         }
 
+        let exporter = Exporter::new(&device, target);
         let mut decoder = Self {
             transform,
             device,
             context,
             adapter,
             staging: None,
+            exporter,
             coded: (0, 0),
             offset: (0, 0),
             picture: (0, 0),
@@ -184,21 +197,22 @@ impl MfDecoder {
         let sample = sample.context("the decoder gave no picture")?;
         let buffer = unsafe { sample.GetBufferByIndex(0)? };
         let frame = match buffer.cast::<IMFDXGIBuffer>() {
-            Ok(dxgi) => self.read_texture(&dxgi)?,
-            Err(_) => read_memory(
+            Ok(dxgi) => self.texture_picture(&dxgi)?,
+            Err(_) => Picture::Memory(read_memory(
                 &buffer
                     .cast()
                     .context("the decoder's picture is in a buffer of an unknown kind")?,
                 self.coded,
                 self.offset,
                 self.picture,
-            )?,
+            )?),
         };
         Ok(Output::Frame(frame))
     }
 
-    /// Copies a decoded NV12 texture to memory.
-    fn read_texture(&mut self, buffer: &IMFDXGIBuffer) -> anyhow::Result<Nv12> {
+    /// The picture in a decoded NV12 texture: copied to a texture shared
+    /// with the window where it can take it, else to memory.
+    fn texture_picture(&mut self, buffer: &IMFDXGIBuffer) -> anyhow::Result<Picture> {
         let mut texture: Option<ID3D11Texture2D> = None;
         unsafe {
             buffer.GetResource(
@@ -210,6 +224,25 @@ impl MfDecoder {
         let index = unsafe { buffer.GetSubresourceIndex()? };
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
+
+        // An odd offset would split a chroma sample.
+        let (x, y) = (
+            (self.offset.0 & !1).min(desc.Width),
+            (self.offset.1 & !1).min(desc.Height),
+        );
+        let (width, picture_height) = (
+            // Even, so the last chroma sample stays inside the row.
+            self.picture.0.min((desc.Width - x) & !1),
+            self.picture.1.min(desc.Height - y) & !1,
+        );
+        if width == 0 || picture_height == 0 {
+            bail!("the decoded picture is empty");
+        }
+        if let Some(exporter) = &mut self.exporter
+            && let Some(picture) = exporter.export(&texture, index, (x, y), (width, picture_height))
+        {
+            return Ok(Picture::Gpu(picture));
+        }
 
         if self
             .staging
@@ -244,19 +277,6 @@ impl MfDecoder {
             ));
         }
         let (staging, _, height) = self.staging.as_ref().expect("made above");
-        // An odd offset would split a chroma sample.
-        let (x, y) = (
-            (self.offset.0 & !1).min(desc.Width),
-            (self.offset.1 & !1).min(desc.Height),
-        );
-        let (width, picture_height) = (
-            // Even, so the last chroma sample stays inside the row.
-            self.picture.0.min((desc.Width - x) & !1),
-            self.picture.1.min(desc.Height - y),
-        );
-        if width == 0 || picture_height == 0 {
-            bail!("the decoded picture is empty");
-        }
         unsafe {
             self.context
                 .CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, index, None);
@@ -280,7 +300,7 @@ impl MfDecoder {
                 pitch,
             );
             self.context.Unmap(staging, 0);
-            Ok(frame)
+            Ok(Picture::Memory(frame))
         }
     }
 }
@@ -288,11 +308,11 @@ impl MfDecoder {
 enum Output {
     None,
     Changed,
-    Frame(Nv12),
+    Frame(Picture),
 }
 
 impl Decoder for MfDecoder {
-    fn decode(&mut self, data: &[u8]) -> anyhow::Result<Option<Nv12>> {
+    fn decode(&mut self, data: &[u8]) -> anyhow::Result<Option<Picture>> {
         let sample = unsafe {
             let buffer = MFCreateMemoryBuffer(data.len() as u32)?;
             let mut bytes = std::ptr::null_mut();
@@ -329,7 +349,7 @@ impl Decoder for MfDecoder {
 
 impl MfDecoder {
     /// Takes every picture the decoder has ready, keeping the newest.
-    fn drain(&mut self, latest: &mut Option<Nv12>) -> anyhow::Result<()> {
+    fn drain(&mut self, latest: &mut Option<Picture>) -> anyhow::Result<()> {
         loop {
             match self.take_output()? {
                 Output::None => return Ok(()),
@@ -435,13 +455,30 @@ fn nv12_layout(pitch: i32, rows: usize, skip: Option<usize>, len: usize) -> anyh
     }
 }
 
+/// The GPU Windows calls high-performance, if it can say.
+fn fast_adapter() -> Option<IDXGIAdapter> {
+    unsafe {
+        CreateDXGIFactory1::<IDXGIFactory6>()
+            .ok()?
+            .EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+            .ok()
+    }
+}
+
 fn video_device() -> anyhow::Result<(ID3D11Device, ID3D11DeviceContext)> {
     let mut device = None;
     let mut context = None;
+    let adapter = fast_adapter();
+    // A device on a given adapter takes no driver type.
+    let driver: D3D_DRIVER_TYPE = if adapter.is_some() {
+        D3D_DRIVER_TYPE_UNKNOWN
+    } else {
+        D3D_DRIVER_TYPE_HARDWARE
+    };
     unsafe {
         D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            adapter.as_ref(),
+            driver,
             HMODULE::default(),
             D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
             Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),

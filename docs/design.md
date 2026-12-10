@@ -76,7 +76,7 @@ The mDNS announcement carries the host's fingerprint, so the viewer can list pai
 
 1. **Done.** End to end with the simple parts: `xcap`, `openh264`, `quinn`, `winit` + `wgpu`, `enigo`, `mdns-sd`. See "Step 1 results" below.
 2. **Done.** Pairing and certificate pinning. See "Pairing" above and "Step 2 results" below.
-3. Hardware encode and decode, and a GPU-only frame path. **Done on Windows**, see "Step 3 results" below. Left: VideoToolbox on macOS, and drawing the decoded texture without copying it to memory.
+3. Hardware encode and decode, and a GPU-only frame path. **Done on Windows**, see "Step 3 results" below. Left: VideoToolbox decoding on macOS.
 4. **Done.** Clipboard, several monitors, cursor channel. See "Step 4 results" below.
 5. Running as a service: secure desktop on Windows, login screen on macOS. **Done**, see "Step 5 results" below. Left on macOS: trying the login window and switching users.
 6. **Done.** Installers and updates. See "Releases and updates" below.
@@ -111,7 +111,7 @@ Found and fixed on the way:
 
 ## Step 3 results
 
-On Windows the host now keeps each frame on the GPU: DXGI Desktop Duplication copies the screen into a texture, the D3D11 video processor scales it and makes NV12, and a Media Foundation hardware encoder reads that texture (`periscope-host/src/gpu`). The viewer decodes with Media Foundation and DXVA, copies the NV12 picture to memory once, and turns it into colour in its shader (`periscope-viewer/src/mf_decode.rs`). Both fall back to the software path if the GPU path does not start, and `--software` forces it.
+On Windows the host now keeps each frame on the GPU: DXGI Desktop Duplication copies the screen into a texture, the D3D11 video processor scales it and makes NV12, and a Media Foundation hardware encoder reads that texture (`periscope-host/src/gpu`). The viewer decodes with Media Foundation and DXVA, copies the NV12 picture on the GPU into a texture wgpu can draw, and turns it into colour in its shader (`periscope-viewer/src/mf_decode.rs`, `zero_copy`). Both fall back to the software path if the GPU path does not start, and `--software` forces it.
 
 Measured on one Windows laptop (RTX 3070, which drives the screen), host and viewer on the same machine, a 3840x2160 screen showing the viewer's own window, so it changes every frame:
 
@@ -126,7 +126,8 @@ Measured on one Windows laptop (RTX 3070, which drives the screen), host and vie
 "Encode" is from having the screen image to having the H.264 bytes; "decode" includes copying the picture to memory.
 
 - The GPU path sends 4K at full frame rate. Software managed 1080p at 30.
-- On this CPU, OpenH264 decodes about as fast as the GPU at 1080p. The GPU's time is mostly the copy back to memory. Drawing the decoded texture directly (a texture shared between D3D11 and wgpu) would remove it; not done yet.
+- On this CPU, OpenH264 decodes about as fast as the GPU at 1080p. The GPU's time was mostly the copy back to memory.
+- Since 0.7 the picture stays on the GPU (`periscope-viewer/src/zero_copy`). The decoder copies each picture into one of three NV12 textures it shares with wgpu by NT handle, and the two take turns with two shared fences, waited on by the GPU, not the CPU: D3D11 signals "ready" after the copy and the wgpu queue waits on it before drawing; the wgpu queue signals "release" after each draw and D3D11 waits on it before writing that texture again. The decoder never writes the texture being shown or the one waiting to be. This needs wgpu on D3D12 (tried first on Windows) and both on the same GPU, so the decoder opens the GPU Windows calls high-performance, as wgpu does. Otherwise, and for snapshots and `--software`, pictures go through memory as before. A 4K picture took 15 to 17 ms to decode and copy in a release build on an RTX 3070 laptop; it takes 0.4 to 1.3 ms now, and the viewer keeps up with the host at about 55 frames per second.
 - All four pairs of GPU and software host and viewer interoperate, and their snapshots match.
 
 Found on the way:

@@ -20,8 +20,11 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Cursor, CursorIcon, CustomCursor, Icon, Window, WindowId};
 
+use crate::decode::Picture;
 use crate::net::{Event, Frame, Latest, Session, StartOptions, Stream};
+use crate::zero_copy::{self, GpuPicture, Importer, Target};
 use crate::{keymap, overlay};
+use periscope_core::yuv::Nv12;
 
 /// Opens the window and runs until it closes or the host goes away. With
 /// `screen`, asks the host for that screen first.
@@ -290,7 +293,7 @@ impl ApplicationHandler<Event> for App {
             Ok(window) => Arc::new(window),
             Err(err) => return self.fail(event_loop, err.into()),
         };
-        match pollster::block_on(Gfx::new(window.clone())) {
+        match pollster::block_on(Gfx::new(window.clone(), self.latest.target())) {
             Ok(gfx) => self.gfx = Some(gfx),
             Err(err) => return self.fail(event_loop, err),
         }
@@ -514,6 +517,8 @@ struct Gfx {
     max_texture: u32,
     /// The surface was just set up again after it was lost or out of date.
     reconfigured: bool,
+    /// Draws pictures the decoder left on the GPU, where it can.
+    importer: Option<Importer>,
 }
 
 struct OverlayImage {
@@ -531,8 +536,9 @@ struct PointerImage {
 }
 
 struct Screen {
-    luma: wgpu::Texture,
-    chroma: wgpu::Texture,
+    /// The luma and chroma textures pictures from memory go into; `None`
+    /// for a picture the decoder left on the GPU.
+    planes: Option<(wgpu::Texture, wgpu::Texture)>,
     bind_group: wgpu::BindGroup,
     width: u32,
     height: u32,
@@ -599,27 +605,40 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 "#;
 
 impl Gfx {
-    async fn new(window: Arc<Window>) -> anyhow::Result<Self> {
+    async fn new(window: Arc<Window>, target: Arc<Target>) -> anyhow::Result<Self> {
         let size = window.inner_size();
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let surface = instance.create_surface(window)?;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await
-            .context("no graphics adapter can draw to this window")?;
+        // The backends that can draw the decoder's pictures in place first,
+        // then any.
+        let mut found = None;
+        for backends in [zero_copy::backends(), wgpu::Backends::all()] {
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.backends = backends;
+            let instance = wgpu::Instance::new(desc);
+            let surface = instance.create_surface(window.clone())?;
+            if let Ok(adapter) = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    ..Default::default()
+                })
+                .await
+            {
+                found = Some((surface, adapter));
+                break;
+            }
+        }
+        let (surface, adapter) = found.context("no graphics adapter can draw to this window")?;
         // The adapter's own limits, not the defaults: a 5K screen is wider
         // than the default 8192 pixels allow for a texture.
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 required_limits: adapter.limits(),
+                required_features: zero_copy::features(&adapter),
                 ..Default::default()
             })
             .await
             .context("could not open the graphics device")?;
+        let importer = Importer::new(&adapter, &device, target);
         let max_texture = device.limits().max_texture_dimension_2d;
 
         let caps = surface.get_capabilities(&adapter);
@@ -741,6 +760,7 @@ impl Gfx {
             overlay_margin: 0.0,
             max_texture,
             reconfigured: false,
+            importer,
         })
     }
 
@@ -848,7 +868,14 @@ impl Gfx {
         }
     }
 
-    fn upload(&mut self, frame: &Frame) {
+    fn upload(&mut self, picture: &Frame) {
+        let frame = match picture {
+            Picture::Memory(frame) => frame,
+            Picture::Gpu(picture) => return self.show_gpu(picture),
+        };
+        if let Some(importer) = &mut self.importer {
+            importer.hide();
+        }
         if !self.fits(frame.width, frame.height) {
             warn!(
                 "cannot show a {}x{} frame: this GPU takes at most {} pixels a side",
@@ -856,12 +883,10 @@ impl Gfx {
             );
             return;
         }
-        let (cw, ch) = Frame::chroma_size(frame.width, frame.height);
-        if self
-            .screen
-            .as_ref()
-            .is_none_or(|s| s.width != frame.width || s.height != frame.height)
-        {
+        let (cw, ch) = Nv12::chroma_size(frame.width, frame.height);
+        if self.screen.as_ref().is_none_or(|s| {
+            s.planes.is_none() || s.width != frame.width || s.height != frame.height
+        }) {
             let luma = self.plane(
                 "luma",
                 frame.width,
@@ -890,16 +915,40 @@ impl Gfx {
                 ],
             });
             self.screen = Some(Screen {
-                luma,
-                chroma,
+                planes: Some((luma, chroma)),
                 bind_group,
                 width: frame.width,
                 height: frame.height,
             });
         }
         let screen = self.screen.as_ref().expect("set above");
-        self.write_plane(&screen.luma, &frame.y, frame.width, frame.height, 1);
-        self.write_plane(&screen.chroma, &frame.uv, cw, ch, 2);
+        let (luma, chroma) = screen.planes.as_ref().expect("set above");
+        self.write_plane(luma, &frame.y, frame.width, frame.height, 1);
+        self.write_plane(chroma, &frame.uv, cw, ch, 2);
+    }
+
+    /// Shows a picture the decoder left on the GPU.
+    fn show_gpu(&mut self, picture: &GpuPicture) {
+        let (width, height) = picture.size();
+        if !self.fits(width, height) {
+            return;
+        }
+        let layout = self.pipeline.get_bind_group_layout(0);
+        let Some(importer) = &mut self.importer else {
+            return;
+        };
+        match importer.show(picture, &layout, &self.sampler) {
+            Ok(bind_group) => {
+                self.screen = Some(Screen {
+                    planes: None,
+                    bind_group,
+                    width,
+                    height,
+                });
+            }
+            // The decoder sends the next pictures through memory.
+            Err(err) => warn!("could not draw the decoded picture in place: {err:#}"),
+        }
     }
 
     fn plane(
@@ -1056,6 +1105,11 @@ impl Gfx {
                 pass.set_bind_group(0, &image.bind_group, &[]);
                 pass.draw(0..4, 0..1);
             }
+        }
+        if self.screen.as_ref().is_some_and(|s| s.planes.is_none())
+            && let Some(importer) = &mut self.importer
+        {
+            importer.before_submit(&self.queue);
         }
         self.queue.submit([encoder.finish()]);
         self.queue.present(output);
