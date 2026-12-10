@@ -9,7 +9,7 @@
 //! - Everywhere, `software`: the frame is copied to the CPU and OpenH264
 //!   encodes it. The fallback.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,10 @@ pub trait Source: Send {
         Ok(())
     }
     fn stop(&mut self) {}
+
+    /// The viewer's window is this many pixels, or `None` if not known:
+    /// encode no wider than fills it. The next frame takes the new size.
+    fn fit_window(&mut self, _window: Option<(u32, u32)>) {}
 
     /// Waits up to `wait` for the screen to change and encodes it. If
     /// `want_keyframe` is set, encodes the latest image as a keyframe even
@@ -104,6 +108,8 @@ impl Capture {
     /// Frame ids come from `ids`, so they keep rising when the viewer
     /// switches screens and the stream starts again. `HostStats` go to
     /// `out` about once a second, and the same numbers into `sent`.
+    /// `window` is the viewer's window size, packed by [`pack_window`].
+    #[allow(clippy::too_many_arguments)]
     pub fn stream(
         &mut self,
         conn: &quinn::Connection,
@@ -112,13 +118,15 @@ impl Capture {
         ids: &AtomicU32,
         out: &Outbox,
         sent: &Sent,
+        window: &AtomicU64,
     ) -> anyhow::Result<()> {
         self.source.start()?;
-        let result = self.stream_started(conn, want_keyframe, stop, ids, out, sent);
+        let result = self.stream_started(conn, want_keyframe, stop, ids, out, sent, window);
         self.source.stop();
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stream_started(
         &mut self,
         conn: &quinn::Connection,
@@ -127,11 +135,21 @@ impl Capture {
         ids: &AtomicU32,
         out: &Outbox,
         sent: &Sent,
+        window: &AtomicU64,
     ) -> anyhow::Result<()> {
         let mut stats = Stats::new(self.source.describe());
         let mut room = Room::default();
+        // Not a packed size, so the first look applies the window's.
+        let mut fitted = u64::MAX;
 
         while !stop.load(Ordering::Relaxed) {
+            let now = window.load(Ordering::Relaxed);
+            if now != fitted {
+                fitted = now;
+                self.source.fit_window(unpack_window(now));
+                // A still screen sends nothing: send it at the new size now.
+                want_keyframe.store(true, Ordering::Relaxed);
+            }
             // The desktop sends no frames while nothing changes, so wake now
             // and then to answer keyframe requests and to see `stop`.
             let frames = self
@@ -172,6 +190,7 @@ impl Capture {
 
 /// Starts streaming on a new thread. The thread hands the capture back when
 /// it ends, or `None` if the capture broke.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     mut capture: Capture,
     conn: quinn::Connection,
@@ -180,9 +199,10 @@ pub fn spawn(
     ids: Arc<AtomicU32>,
     out: Outbox,
     sent: Sent,
+    window: Arc<AtomicU64>,
 ) -> std::thread::JoinHandle<Option<Capture>> {
     std::thread::spawn(move || {
-        match capture.stream(&conn, &want_keyframe, &stop, &ids, &out, &sent) {
+        match capture.stream(&conn, &want_keyframe, &stop, &ids, &out, &sent, &window) {
             Ok(()) => Some(capture),
             Err(err) => {
                 eprintln!("video stopped: {err:#}");
@@ -191,6 +211,18 @@ pub fn spawn(
             }
         }
     })
+}
+
+/// The viewer's window size in one number, for an atomic: 0 means not known.
+pub fn pack_window(width: u32, height: u32) -> u64 {
+    if width == 0 || height == 0 {
+        return 0;
+    }
+    (width as u64) << 32 | height as u64
+}
+
+fn unpack_window(packed: u64) -> Option<(u32, u32)> {
+    (packed != 0).then_some(((packed >> 32) as u32, packed as u32))
 }
 
 /// Decides which frames to send when the network is slower than the video.

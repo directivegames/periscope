@@ -297,6 +297,8 @@ impl ApplicationHandler<Event> for App {
             Ok(gfx) => self.gfx = Some(gfx),
             Err(err) => return self.fail(event_loop, err),
         }
+        let size = window.inner_size();
+        self.stream.window_size(size.width, size.height);
         self.window = Some(window);
     }
 
@@ -346,6 +348,9 @@ impl ApplicationHandler<Event> for App {
                 if let Some(gfx) = &mut self.gfx {
                     gfx.resize(size);
                 }
+                // The host fits the video to the window. A minimized
+                // window is 0 by 0, and keeps the size it had.
+                self.stream.window_size(size.width, size.height);
             }
             // The overlay's text follows the window's scale.
             WindowEvent::ScaleFactorChanged { .. } if self.show_stats => self.update_overlay(),

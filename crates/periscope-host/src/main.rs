@@ -32,7 +32,7 @@ mod update;
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -511,9 +511,22 @@ async fn serve(
     let mut shown = screens[0].info.name.clone();
     let rect = Arc::new(Mutex::new(screens[0].rect));
     let ids = Arc::new(AtomicU32::new(0));
+    // The viewer's window size, which the video fits; 0 until it says.
+    let window = Arc::new(AtomicU64::new(0));
     // `None` only if starting another screen failed, which ends the session.
-    let mut video =
-        Some(Video::start(captures, options, &screens[0], &conn, &ids, &out, &sent).await?);
+    let mut video = Some(
+        Video::start(
+            captures,
+            options,
+            &screens[0],
+            &conn,
+            &ids,
+            &out,
+            &sent,
+            &window,
+        )
+        .await?,
+    );
     let input =
         (!options.view_only).then(|| input::spawn(rect.clone(), host.asked_for_input.clone()));
     // Until the session ends, which drops it.
@@ -599,8 +612,17 @@ async fn serve(
                 shown = screens[index].info.name.clone();
                 *rect.lock().unwrap() = screens[index].rect;
                 // Opening a screen can take a while, so it runs off this task.
-                match Video::start(captures, options, &screens[index], &conn, &ids, &out, &sent)
-                    .await
+                match Video::start(
+                    captures,
+                    options,
+                    &screens[index],
+                    &conn,
+                    &ids,
+                    &out,
+                    &sent,
+                    &window,
+                )
+                .await
                 {
                     Ok(started) => video = Some(started),
                     Err(err) => break Err(err),
@@ -611,6 +633,9 @@ async fn serve(
                 if let Some(clipboard) = &clipboard {
                     clipboard.text_from_peer(text);
                 }
+            }
+            Ok(ControlMessage::WindowSize { width, height }) => {
+                window.store(capture::pack_window(width, height), Ordering::Relaxed);
             }
             Ok(ControlMessage::SecureAttention) => {
                 if !options.view_only {
@@ -645,6 +670,7 @@ struct Video {
 
 impl Video {
     /// Starts streaming `screen`, with a capture from `captures` or a new one.
+    #[allow(clippy::too_many_arguments)]
     async fn start(
         captures: &mut HashMap<String, capture::Capture>,
         options: &Options,
@@ -653,6 +679,7 @@ impl Video {
         ids: &Arc<AtomicU32>,
         out: &outbox::Outbox,
         sent: &capture::Sent,
+        window: &Arc<AtomicU64>,
     ) -> anyhow::Result<Self> {
         let name = screen.info.name.clone();
         let capture = match captures.remove(&name) {
@@ -676,6 +703,7 @@ impl Video {
             ids.clone(),
             out.clone(),
             sent.clone(),
+            window.clone(),
         );
         Ok(Self {
             name,

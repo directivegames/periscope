@@ -80,6 +80,28 @@ enum Outgoing {
     Finish(tokio::sync::oneshot::Sender<()>),
 }
 
+/// How long the window's size must stay the same before the host hears it.
+const RESIZE_QUIET: Duration = Duration::from_millis(300);
+
+/// Starts a task that tells the host the window's size once it settles.
+fn send_window_size(control: Control) -> tokio::sync::watch::Sender<(u32, u32)> {
+    let (tx, mut rx) = tokio::sync::watch::channel((0, 0));
+    tokio::spawn(async move {
+        while rx.changed().await.is_ok() {
+            loop {
+                match tokio::time::timeout(RESIZE_QUIET, rx.changed()).await {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(_)) => return,
+                    Err(_) => break,
+                }
+            }
+            let (width, height) = *rx.borrow_and_update();
+            control.send(ControlMessage::WindowSize { width, height });
+        }
+    });
+    tx
+}
+
 /// Queues control messages for the host.
 #[derive(Clone)]
 struct Control(mpsc::UnboundedSender<Outgoing>);
@@ -94,6 +116,9 @@ impl Control {
 #[derive(Clone)]
 pub struct Stream {
     control: Control,
+    /// The window's size, for the host to fit the video to; `None` for a
+    /// host too old to take it.
+    window: Option<tokio::sync::watch::Sender<(u32, u32)>>,
     /// Swap Control and Command, between a Mac and another system.
     swap_keys: bool,
     conn: quinn::Connection,
@@ -121,6 +146,18 @@ impl Stream {
     /// not changed.
     pub fn request_keyframe(&self) {
         self.control.send(ControlMessage::RequestKeyframe);
+    }
+
+    /// Tells the host the window's size in pixels, so it sends video no
+    /// larger than that. Sent once the size stops changing for a moment,
+    /// as each new size makes the host start a new encoder.
+    pub fn window_size(&self, width: u32, height: u32) {
+        if let Some(window) = &self.window
+            && width > 0
+            && height > 0
+        {
+            window.send_replace((width, height));
+        }
     }
 
     /// Asks the host for another of its screens. The host answers with
@@ -361,6 +398,8 @@ impl Session {
         let (control_tx, mut control_rx) = mpsc::unbounded_channel::<Outgoing>();
         let control = Control(control_tx);
         let swap_keys = keys::swaps_control_and_command(keys::this_os(), &self.host_os);
+        let window = wire::version_at_least(&self.host_version, wire::WINDOW_SIZE_SINCE)
+            .then(|| send_window_size(control.clone()));
         let Session {
             latest,
             conn,
@@ -597,6 +636,7 @@ impl Session {
 
         Stream {
             control,
+            window,
             swap_keys,
             conn,
             endpoint,

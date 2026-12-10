@@ -30,6 +30,8 @@ pub struct GpuSource {
     converter: Option<Converter>,
     encoder: Option<Encoder>,
     max_width: Option<u32>,
+    /// The viewer's window, which may make the video narrower still.
+    window: Option<(u32, u32)>,
     /// When the encoder was last asked for a keyframe that has not come out.
     keyframe_asked: Option<Instant>,
     /// How long the last frame took, for output that comes out late.
@@ -59,6 +61,7 @@ impl GpuSource {
             converter: None,
             encoder: None,
             max_width,
+            window: None,
             keyframe_asked: None,
             last_took: Duration::ZERO,
         };
@@ -72,7 +75,12 @@ impl GpuSource {
             return Ok(false);
         };
         let (width, height) = self.duplication.image_size();
-        let (out_w, out_h) = scale::fit_width(width, height, self.max_width);
+        let limit = scale::narrowest(
+            self.max_width,
+            self.window
+                .and_then(|window| scale::width_for_window((width, height), window)),
+        );
+        let (out_w, out_h) = scale::fit_width(width, height, limit);
         let generation = self.duplication.generation();
         if self
             .converter
@@ -105,6 +113,10 @@ impl GpuSource {
 }
 
 impl Source for GpuSource {
+    fn fit_window(&mut self, window: Option<(u32, u32)>) {
+        self.window = window;
+    }
+
     fn describe(&self) -> String {
         let (width, height) = self.duplication.screen_size();
         let size = match self.converter.as_ref().map(|c| c.output_size()) {

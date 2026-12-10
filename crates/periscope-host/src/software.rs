@@ -20,6 +20,8 @@ pub struct SoftwareSource {
     last: Option<grab::Image>,
     encoder: Option<H264>,
     max_width: u32,
+    /// The viewer's window, which may make the video narrower still.
+    window: Option<(u32, u32)>,
 }
 
 impl SoftwareSource {
@@ -30,6 +32,7 @@ impl SoftwareSource {
             last: None,
             encoder: None,
             max_width,
+            window: None,
         })
     }
 }
@@ -45,6 +48,10 @@ impl Source for SoftwareSource {
 
     fn start(&mut self) -> anyhow::Result<()> {
         self.grabber.start()
+    }
+
+    fn fit_window(&mut self, window: Option<(u32, u32)>) {
+        self.window = window;
     }
 
     fn stop(&mut self) {
@@ -63,7 +70,11 @@ impl Source for SoftwareSource {
         };
 
         let started = Instant::now();
-        let factor = scale::factor_for(image.width, self.max_width);
+        let for_window = self
+            .window
+            .and_then(|window| scale::width_for_window((image.width, image.height), window));
+        let limit = scale::narrowest(Some(self.max_width), for_window).unwrap_or(self.max_width);
+        let factor = scale::factor_for(image.width, limit);
         let scaled;
         let (pixels, width, height) = if factor > 1 {
             let (mut pixels, width, height) =

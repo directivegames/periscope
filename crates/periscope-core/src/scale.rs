@@ -19,6 +19,34 @@ pub fn fit_width(width: u32, height: u32, max_width: Option<u32>) -> (u32, u32) 
     ((w & !1).max(2), (h & !1).max(2))
 }
 
+/// Video is not made narrower than this for a small window, so a window
+/// made larger again looks sharp at once, before the host catches up.
+pub const MIN_WINDOW_WIDTH: u32 = 640;
+
+/// The width to send a `screen` at for a viewer window of `window` pixels:
+/// wide enough to fill the window where the picture fits it, rounded up to
+/// a whole macroblock. `None` means the full width: the window is as large
+/// as the screen, or its size is not known.
+pub fn width_for_window(screen: (u32, u32), window: (u32, u32)) -> Option<u32> {
+    let ((sw, sh), (ww, wh)) = (screen, window);
+    if sw == 0 || sh == 0 || ww == 0 || wh == 0 {
+        return None;
+    }
+    // The picture keeps its shape, so the window's height may be the limit.
+    let by_height = (wh as u64 * sw as u64).div_ceil(sh as u64);
+    let width = (ww as u64).min(by_height).max(MIN_WINDOW_WIDTH as u64);
+    let width = width.div_ceil(16) * 16;
+    (width < sw as u64).then_some(width as u32)
+}
+
+/// The smaller of two width limits, where `None` means no limit.
+pub fn narrowest(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (limit, None) | (None, limit) => limit,
+    }
+}
+
 /// The most 16 by 16 macroblocks in a frame that H.264 allows, at level
 /// 5.2: 4096 by 2304 pixels.
 pub const H264_MAX_MACROBLOCKS: u32 = 36_864;
@@ -74,6 +102,26 @@ pub fn downscale_rgba(src: &[u8], width: u32, height: u32, factor: u32) -> (Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_as_large_as_the_screen_gets_the_full_width() {
+        assert_eq!(width_for_window((3840, 2160), (3840, 2160)), None);
+        assert_eq!(width_for_window((3840, 2160), (5120, 2880)), None);
+        assert_eq!(width_for_window((3840, 2160), (0, 0)), None);
+    }
+
+    #[test]
+    fn a_smaller_window_gets_video_that_fills_it() {
+        // Wide window: the height is the limit.
+        assert_eq!(width_for_window((3840, 2160), (2824, 1300)), Some(2320));
+        // Tall window: the width is the limit.
+        assert_eq!(width_for_window((3840, 2160), (1900, 2000)), Some(1904));
+    }
+
+    #[test]
+    fn a_tiny_window_still_gets_a_usable_width() {
+        assert_eq!(width_for_window((3840, 2160), (200, 100)), Some(640));
+    }
 
     #[test]
     fn fit_h264_keeps_a_retina_screen_whole_and_shrinks_a_5k_one() {

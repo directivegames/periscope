@@ -147,6 +147,30 @@ pub enum ControlMessage {
     SecureAttention,
     /// How the host's side of the video is doing.
     HostStats(HostStats),
+    /// The size of the viewer's window in pixels, so the host sends video
+    /// no larger than it is shown. Sent only to hosts at
+    /// [`WINDOW_SIZE_SINCE`] or later: older ones end the session on a
+    /// message they do not know.
+    WindowSize {
+        width: u32,
+        height: u32,
+    },
+}
+
+/// The first host version that takes [`ControlMessage::WindowSize`].
+pub const WINDOW_SIZE_SINCE: (u64, u64, u64) = (0, 7, 0);
+
+/// Whether `version` (such as `0.7.0`, or `0.7.0-dev`) is `min` or later.
+/// A version that does not read as one is not.
+pub fn version_at_least(version: &str, min: (u64, u64, u64)) -> bool {
+    let core = version.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(Some(major)), Some(Some(minor)), Some(Some(patch)), None) => {
+            (major, minor, patch) >= min
+        }
+        _ => false,
+    }
 }
 
 impl ControlMessage {
@@ -235,6 +259,11 @@ impl ControlMessage {
                 out.extend_from_slice(&stats.encode_ms.to_le_bytes());
                 out.extend_from_slice(&stats.bits_per_second.to_le_bytes());
                 put_str(&mut out, &stats.encoder);
+            }
+            ControlMessage::WindowSize { width, height } => {
+                out.push(15);
+                out.extend_from_slice(&width.to_le_bytes());
+                out.extend_from_slice(&height.to_le_bytes());
             }
         }
         let len = (out.len() - 4) as u32;
@@ -339,6 +368,10 @@ impl ControlMessage {
                     encoder: r.string()?,
                 })
             }
+            15 => ControlMessage::WindowSize {
+                width: r.u32()?,
+                height: r.u32()?,
+            },
             tag => bail!("unknown control message {tag}"),
         };
         ensure!(
@@ -492,6 +525,26 @@ mod tests {
         let len = decode_len(bytes[..4].try_into().unwrap()).unwrap();
         assert_eq!(len, bytes.len() - 4);
         assert_eq!(ControlMessage::decode(&bytes[4..]).unwrap(), message);
+    }
+
+    #[test]
+    fn a_window_size_reads_back() {
+        round_trip(ControlMessage::WindowSize {
+            width: 2560,
+            height: 1369,
+        });
+    }
+
+    #[test]
+    fn only_hosts_from_0_7_get_the_window_size() {
+        assert!(version_at_least("0.7.0", WINDOW_SIZE_SINCE));
+        assert!(version_at_least("0.7.0-dev", WINDOW_SIZE_SINCE));
+        assert!(version_at_least("0.10.2", WINDOW_SIZE_SINCE));
+        assert!(version_at_least("1.0.0", WINDOW_SIZE_SINCE));
+        assert!(!version_at_least("0.6.9", WINDOW_SIZE_SINCE));
+        assert!(!version_at_least("0.6", WINDOW_SIZE_SINCE));
+        assert!(!version_at_least("", WINDOW_SIZE_SINCE));
+        assert!(!version_at_least("seven", WINDOW_SIZE_SINCE));
     }
 
     #[test]
