@@ -46,7 +46,7 @@ cargo test --workspace --locked
 - **Everything on the wire is encrypted**, even on a LAN. Peers must pair before a host accepts input.
 - **Errors:** `anyhow` with `.with_context` saying what failed. Show `format!("{err:#}")` to the user.
 
-- **Updates install code from GitHub as SYSTEM** on machines with the service. Keep the checks: only installed copies update, every download must match the release's `SHA256SUMS.txt`, the service keeps its setup in its own folder that only administrators can change, and it installs only when no viewer is connected. Development builds do not look for updates unless `PERISCOPE_CHECK_UPDATES` is set; `PERISCOPE_FAKE_VERSION` pretends to be an older version.
+- **Updates install code from GitHub as SYSTEM** on machines with the service. Keep the checks: only installed copies update, every download must match the release's `SHA256SUMS.txt`, the service keeps its setup in its own folder that only administrators can change, and it installs only when no viewer is connected. Only `cargo xtask dist` builds look for updates (it sets `PERISCOPE_DIST` at build time); other builds do not unless `PERISCOPE_CHECK_UPDATES` is set; `PERISCOPE_FAKE_VERSION` pretends to be an older version.
 - **Releases:** set `version` in `Cargo.toml`, add its section to `CHANGELOG.md`, and push a `v` tag after CI passes. Ask the user before tagging.
 
 ## Tests

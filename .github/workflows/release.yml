@@ -89,7 +89,7 @@ jobs:
     name: Windows installer
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust toolchain
         run: |
           rustup update stable --no-self-update
@@ -103,14 +103,14 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
-            choco install innosetup --yes --no-progress
+            choco install innosetup --version 6.7.1 --yes --no-progress
           }
           # NASM makes OpenH264's software encoder faster.
-          choco install nasm --yes --no-progress
+          choco install nasm --version 3.2.0 --yes --no-progress
           Add-Content $env:GITHUB_PATH "$env:ProgramFiles\NASM"
       - name: Restore the dependency cache
         id: cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -124,7 +124,7 @@ jobs:
         run: cargo xtask dist
       - name: Save the dependency cache
         if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -204,13 +204,13 @@ jobs:
           for _ in $(seq 60); do [ -e "$dir" ] || break; sleep 1; done
           if [ -e "$dir" ]; then ls -la "$dir"; echo "the uninstaller left $dir"; exit 1; fi
           if sc query periscope; then echo "the uninstaller left the service"; exit 1; fi
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: smoke-windows
           path: smoke/
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows
           path: target/dist/*-setup.exe
@@ -225,7 +225,7 @@ jobs:
       # main, like the other signing secrets.
       APPLE_TEAM_ID: ${{ (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main') && secrets.APPLE_TEAM_ID || '' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust toolchain (Apple silicon)
         run: |
           rustup update stable --no-self-update
@@ -278,7 +278,7 @@ jobs:
           echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
       - name: Restore the dependency cache
         id: cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -305,7 +305,7 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main') && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
       - name: Save the dependency cache
         if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -374,13 +374,13 @@ jobs:
           else
             cat smoke/macos-update.txt; exit 1
           fi
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: smoke-macos
           path: smoke/
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos
           path: target/dist/*.dmg
@@ -394,7 +394,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: |
             CHANGELOG.md
@@ -409,7 +409,7 @@ jobs:
             echo "::error::$GITHUB_REF_NAME is on a commit that is not on main; only main is released"
             exit 1
           fi
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: "{windows,macos}"
           path: dist

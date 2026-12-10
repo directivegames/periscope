@@ -68,7 +68,9 @@ impl Source for GpuSource {
             }
             None => false,
         };
-        let keyframe = want_keyframe.swap(false, Ordering::Relaxed);
+        // Read, not cleared: the request stays until a keyframe comes out,
+        // so one asked for before the first image is not lost.
+        let keyframe = want_keyframe.load(Ordering::Relaxed);
         if !fresh && !keyframe {
             return Ok(Vec::new());
         }
@@ -80,17 +82,25 @@ impl Source for GpuSource {
         if self.encoder.size() != (width, height) {
             self.encoder = Encoder::new(width, height)?;
         }
-        let frames = self.encoder.encode(frame, keyframe)?;
-        let took = started.elapsed();
-        Ok(frames
+        let frames: Vec<Encoded> = self
+            .encoder
+            .encode(frame, keyframe)?
             .into_iter()
             .map(|data| Encoded {
                 keyframe: h264::is_keyframe(&data),
                 data,
                 width,
                 height,
-                took,
+                took: started.elapsed(),
             })
-            .collect())
+            .collect();
+        if frames.iter().any(|f| f.keyframe) {
+            want_keyframe.store(false, Ordering::Relaxed);
+        } else if keyframe {
+            // The encoder did not make the keyframe it was asked for. A new
+            // encoder starts with one, on the next call.
+            self.encoder = Encoder::new(width, height)?;
+        }
+        Ok(frames)
     }
 }

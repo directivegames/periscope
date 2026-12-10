@@ -46,11 +46,15 @@ pub fn current_version() -> Version {
         .unwrap_or_else(|| Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version"))
 }
 
-/// Whether to look for updates on start. Development builds do not, unless
-/// `PERISCOPE_CHECK_UPDATES` is set.
+/// Whether to look for updates on start. Only builds made by `cargo xtask
+/// dist`, which sets `PERISCOPE_DIST`, do, unless `PERISCOPE_CHECK_UPDATES`
+/// is set. A local `--release` build is still a development build.
 pub fn checks_enabled() -> bool {
-    !cfg!(debug_assertions) || std::env::var_os("PERISCOPE_CHECK_UPDATES").is_some()
+    IS_DIST || std::env::var_os("PERISCOPE_CHECK_UPDATES").is_some()
 }
+
+/// Set at build time by `cargo xtask dist`.
+const IS_DIST: bool = option_env!("PERISCOPE_DIST").is_some();
 
 /// Where a downloaded setup waits, for a program a user runs.
 pub fn user_downloads() -> PathBuf {

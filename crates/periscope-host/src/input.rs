@@ -14,6 +14,10 @@
 //! host that found none says so in [`lacks_permission`], and the service's
 //! host starts again after the session to see a new one.
 //!
+//! Moves that queue up while the system is slow are merged into the last
+//! one, so the pointer does not lag behind replaying old positions. Keys,
+//! buttons and scrolls are never dropped.
+//!
 //! The thread notes which keys and buttons are down, and lets them all go
 //! when the session ends, so a viewer that goes mid-press leaves none stuck.
 
@@ -38,10 +42,16 @@ pub fn lacks_permission() -> bool {
     LACKS_PERMISSION.load(Ordering::Relaxed)
 }
 
-/// Starts the input thread. Dropping the sender stops it. `asked` is the
-/// note that says the system has asked for permission to send input.
-pub fn spawn(screen: Arc<Mutex<Rect>>, asked: PathBuf) -> mpsc::Sender<InputEvent> {
-    let (tx, rx) = mpsc::channel();
+/// Events waiting for the input thread at most. Moves are merged, so the
+/// queue fills only if the system stops taking input; then new events are
+/// dropped, and keys still held are let go when the session ends.
+pub const QUEUE: usize = 1024;
+
+/// Starts the input thread. Dropping the sender stops it; send with
+/// `try_send`, which never waits. `asked` is the note that says the system
+/// has asked for permission to send input.
+pub fn spawn(screen: Arc<Mutex<Rect>>, asked: PathBuf) -> mpsc::SyncSender<InputEvent> {
+    let (tx, rx) = mpsc::sync_channel(QUEUE);
     std::thread::spawn(move || {
         if let Err(err) = run(rx, &screen, &asked) {
             eprintln!("input stopped: {err:#}");
@@ -82,7 +92,8 @@ fn run(rx: mpsc::Receiver<InputEvent>, screen: &Mutex<Rect>, asked: &Path) -> an
     let mut checked = std::time::Instant::now();
     let mut held = Held::default();
 
-    for event in rx {
+    let mut events = Merged::new(rx);
+    while let Some(event) = events.next() {
         held.note(&event);
         // Input goes to the desktop that has input: follow it there.
         if checked.elapsed() >= std::time::Duration::from_millis(100) {
@@ -134,6 +145,39 @@ fn run(rx: mpsc::Receiver<InputEvent>, screen: &Mutex<Rect>, asked: &Path) -> an
         let _ = enigo.button(enigo_button(button), Direction::Release);
     }
     Ok(())
+}
+
+/// Events from the viewer, with moves that queued up merged into the last.
+struct Merged {
+    rx: mpsc::Receiver<InputEvent>,
+    /// An event taken from the queue while looking past a move.
+    next: Option<InputEvent>,
+}
+
+impl Merged {
+    fn new(rx: mpsc::Receiver<InputEvent>) -> Self {
+        Self { rx, next: None }
+    }
+
+    /// The next event, waiting for one. `None` once the viewer is gone and
+    /// the queue is empty.
+    fn next(&mut self) -> Option<InputEvent> {
+        let mut event = match self.next.take() {
+            Some(event) => event,
+            None => self.rx.recv().ok()?,
+        };
+        while matches!(event, InputEvent::MouseMove { .. }) {
+            match self.rx.try_recv() {
+                Ok(later @ InputEvent::MouseMove { .. }) => event = later,
+                Ok(other) => {
+                    self.next = Some(other);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        Some(event)
+    }
 }
 
 /// The keys and mouse buttons the viewer holds down.
@@ -270,6 +314,40 @@ mod tests {
 
     fn key(usage: u16, pressed: bool) -> InputEvent {
         InputEvent::Key { usage, pressed }
+    }
+
+    fn mouse(x: f32) -> InputEvent {
+        InputEvent::MouseMove { x, y: 0.5 }
+    }
+
+    #[test]
+    fn queued_moves_merge_into_the_last_and_keys_stay_in_order() {
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
+        for event in [
+            mouse(0.1),
+            mouse(0.2),
+            mouse(0.3),
+            key(4, true),
+            mouse(0.4),
+            key(4, false),
+            mouse(0.5),
+            mouse(0.6),
+        ] {
+            tx.send(event).unwrap();
+        }
+        drop(tx);
+        let mut merged = Merged::new(rx);
+        let got: Vec<_> = std::iter::from_fn(|| merged.next()).collect();
+        assert_eq!(
+            got,
+            [
+                mouse(0.3),
+                key(4, true),
+                mouse(0.4),
+                key(4, false),
+                mouse(0.6)
+            ]
+        );
     }
 
     #[test]

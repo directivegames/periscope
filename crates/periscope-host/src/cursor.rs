@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::outbox::Outbox;
 use periscope_core::wire::ControlMessage;
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::screens::Rect;
 
@@ -17,7 +17,7 @@ const POLL: Duration = Duration::from_millis(8);
 /// Watches the pointer until `stop` is set or the viewer is gone.
 pub fn spawn(
     screen: Arc<Mutex<Rect>>,
-    out: UnboundedSender<ControlMessage>,
+    out: Outbox,
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {

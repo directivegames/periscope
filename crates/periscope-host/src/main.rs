@@ -23,6 +23,7 @@ mod gpu;
 #[path = "gpu_macos/mod.rs"]
 mod gpu;
 mod input;
+mod outbox;
 mod permissions;
 mod screens;
 mod service;
@@ -496,7 +497,7 @@ async fn serve(
     send.write_all(&welcome.encode()).await?;
 
     // Everything the host sends from now on goes through one writer.
-    let (out, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<ControlMessage>();
+    let (out, mut out_rx) = outbox::channel();
     let writer = tokio::spawn(async move {
         while let Some(message) = out_rx.recv().await {
             if send.write_all(&message.encode()).await.is_err() {
@@ -572,7 +573,8 @@ async fn serve(
         match message {
             Ok(ControlMessage::Input(event)) => {
                 if let Some(input) = &input {
-                    let _ = input.send(event);
+                    // Never waits: a full queue drops the event.
+                    let _ = input.try_send(event);
                 }
             }
             Ok(ControlMessage::RequestKeyframe) => {
@@ -649,7 +651,7 @@ impl Video {
         screen: &screens::Screen,
         conn: &quinn::Connection,
         ids: &Arc<AtomicU32>,
-        out: &tokio::sync::mpsc::UnboundedSender<ControlMessage>,
+        out: &outbox::Outbox,
         sent: &capture::Sent,
     ) -> anyhow::Result<Self> {
         let name = screen.info.name.clone();

@@ -162,6 +162,10 @@ fn file_name(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("no file name in {}", path.display()))
 }
 
+/// Tells the programs at build time that they are a release: only these
+/// look for updates.
+const DIST: &str = "PERISCOPE_DIST";
+
 /// The programs in the Windows package.
 const EXES: [&str; 2] = ["periscope.exe", "periscope-host.exe"];
 
@@ -169,17 +173,20 @@ const EXES: [&str; 2] = ["periscope.exe", "periscope-host.exe"];
 /// `target/release/periscope-host.exe` does not block it.
 fn build_windows(root: &Path, version: &str) -> Result<Build, String> {
     let target_dir = root.join("target").join("dist").join("build");
-    run(Command::new(cargo()).current_dir(root).args([
-        "build",
-        "--release",
-        "--locked",
-        "-p",
-        "periscope-viewer",
-        "-p",
-        "periscope-host",
-        "--target-dir",
-        &target_dir.to_string_lossy(),
-    ]))?;
+    run(Command::new(cargo())
+        .current_dir(root)
+        .env(DIST, "1")
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "periscope-viewer",
+            "-p",
+            "periscope-host",
+            "--target-dir",
+            &target_dir.to_string_lossy(),
+        ]))?;
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
@@ -197,7 +204,7 @@ fn build_windows(root: &Path, version: &str) -> Result<Build, String> {
 /// periscope.app from platform/macos/bundle.sh.
 /// Apple silicon only: periscope does not support Intel Macs.
 fn build_macos(root: &Path, version: &str) -> Result<Build, String> {
-    run(&mut Command::new(root.join("platform/macos/bundle.sh")))?;
+    run(Command::new(root.join("platform/macos/bundle.sh")).env(DIST, "1"))?;
     let app = root.join("target/macos/periscope.app");
     if notary().is_some() {
         // Apple takes a zip of an app, not the app itself.

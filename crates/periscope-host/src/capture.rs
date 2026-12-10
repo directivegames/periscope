@@ -17,8 +17,8 @@ use anyhow::Context;
 use periscope_core::stats::{self, Rates, Totals};
 use periscope_core::video::{EncodedFrame, packetize};
 use periscope_core::wire::{ControlMessage, HostStats};
-use tokio::sync::mpsc::UnboundedSender;
 
+use crate::outbox::Outbox;
 use crate::screens::Screen;
 
 /// What the host sent over the last second, and the frame size, for the
@@ -110,7 +110,7 @@ impl Capture {
         want_keyframe: &AtomicBool,
         stop: &AtomicBool,
         ids: &AtomicU32,
-        out: &UnboundedSender<ControlMessage>,
+        out: &Outbox,
         sent: &Sent,
     ) -> anyhow::Result<()> {
         self.source.start()?;
@@ -125,7 +125,7 @@ impl Capture {
         want_keyframe: &AtomicBool,
         stop: &AtomicBool,
         ids: &AtomicU32,
-        out: &UnboundedSender<ControlMessage>,
+        out: &Outbox,
         sent: &Sent,
     ) -> anyhow::Result<()> {
         let mut stats = Stats::new(self.source.describe());
@@ -178,7 +178,7 @@ pub fn spawn(
     want_keyframe: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     ids: Arc<AtomicU32>,
-    out: UnboundedSender<ControlMessage>,
+    out: Outbox,
     sent: Sent,
 ) -> std::thread::JoinHandle<Option<Capture>> {
     std::thread::spawn(move || {
@@ -247,7 +247,7 @@ impl Stats {
         self.size = (width, height);
     }
 
-    fn report(&mut self, out: &UnboundedSender<ControlMessage>, sent: &Sent) {
+    fn report(&mut self, out: &Outbox, sent: &Sent) {
         let now = Instant::now();
         let since_sent = now - self.sent.0;
         if since_sent >= stats::PERIOD {

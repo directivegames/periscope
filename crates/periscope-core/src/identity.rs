@@ -66,18 +66,45 @@ impl Identity {
         Ok(identity)
     }
 
-    /// Both files, or `None` if either is missing. A damaged file is read
-    /// as it is: making a new identity would quietly undo every pairing.
+    /// Both files, or `None` if either is missing. Damaged files are an
+    /// error, not a reason to make a new identity: that would quietly undo
+    /// every pairing.
     fn load(cert_path: &Path, key_path: &Path) -> anyhow::Result<Option<Self>> {
         if !(cert_path.exists() && key_path.exists()) {
             return Ok(None);
         }
-        Ok(Some(Self {
+        let identity = Self {
             cert_der: std::fs::read(cert_path)
                 .with_context(|| format!("could not read {}", cert_path.display()))?,
             key_der: std::fs::read(key_path)
                 .with_context(|| format!("could not read {}", key_path.display()))?,
-        }))
+        };
+        identity.check().with_context(|| {
+            format!(
+                "{} and {} are damaged or do not belong together. Move both \
+                 away to make a new identity; paired computers must then pair again",
+                cert_path.display(),
+                key_path.display()
+            )
+        })?;
+        Ok(Some(identity))
+    }
+
+    /// The key must be a private key, and its public key must be the one in
+    /// the certificate. The certificate holds the public key as it is, so
+    /// finding those bytes in it is enough.
+    fn check(&self) -> anyhow::Result<()> {
+        use rcgen::PublicKeyData;
+        let key = rcgen::KeyPair::try_from(self.key_der.as_slice())
+            .context("the key is not a private key")?;
+        let public = key.subject_public_key_info();
+        anyhow::ensure!(
+            self.cert_der
+                .windows(public.len())
+                .any(|part| part == public.as_slice()),
+            "the certificate is not for this key"
+        );
+        Ok(())
     }
 
     pub fn fingerprint(&self) -> Fingerprint {
@@ -127,6 +154,30 @@ impl Fingerprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_damaged_key_is_an_error_and_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        Identity::load_or_create(dir.path(), "host").unwrap();
+        let key = dir.path().join("host-key.der");
+        std::fs::write(&key, b"not a key").unwrap();
+        let err = Identity::load_or_create(dir.path(), "host").unwrap_err();
+        assert!(format!("{err:#}").contains("pair again"), "{err:#}");
+        assert_eq!(std::fs::read(&key).unwrap(), b"not a key");
+    }
+
+    #[test]
+    fn a_certificate_for_another_key_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        Identity::load_or_create(dir.path(), "host").unwrap();
+        Identity::load_or_create(dir.path(), "viewer").unwrap();
+        std::fs::copy(
+            dir.path().join("viewer-cert.der"),
+            dir.path().join("host-cert.der"),
+        )
+        .unwrap();
+        assert!(Identity::load_or_create(dir.path(), "host").is_err());
+    }
 
     #[test]
     fn an_identity_is_made_once_and_then_loaded_unchanged() {
