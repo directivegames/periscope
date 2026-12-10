@@ -1540,7 +1540,10 @@ impl HostsWindow {
                             .text_sm()
                             .text_color(theme.muted_foreground)
                             .child(local.details(now)),
-                    ),
+                    )
+                    .when_some(local.stats.as_ref(), |el, stats| {
+                        el.child(div().text_sm().text_color(theme.info).child(stats.line()))
+                    }),
             )
             .child(
                 Button::new("disconnect-local")

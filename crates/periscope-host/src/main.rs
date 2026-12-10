@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
 use periscope_core::identity::{self, Fingerprint, Identity};
-use periscope_core::local_session::{self, LocalSession};
+use periscope_core::local_session::{self, LocalSession, SentStats};
 use periscope_core::pairing::{Pairing, Role};
 use periscope_core::trust::TrustStore;
 use periscope_core::wire::{self, ControlMessage};
@@ -463,9 +463,13 @@ async fn serve(
             }
         };
 
+    // What the video thread sends, for the status file.
+    let sent = capture::Sent::default();
     // So the viewer on this computer can show who is connected.
     let status = StatusFile::start(
         status_folder(options),
+        conn.clone(),
+        sent.clone(),
         LocalSession {
             viewer: viewer.name,
             app_version: (!viewer.version.is_empty()).then_some(viewer.version),
@@ -473,6 +477,7 @@ async fn serve(
             since: unix_now(),
             updated: unix_now(),
             view_only: options.view_only,
+            stats: None,
         },
     );
 
@@ -507,6 +512,7 @@ async fn serve(
         &conn,
         &ids,
         &out,
+        &sent,
     )?);
     let input =
         (!options.view_only).then(|| input::spawn(rect.clone(), host.asked_for_input.clone()));
@@ -563,7 +569,7 @@ async fn serve(
                 });
                 current = index;
                 *rect.lock().unwrap() = screens[index].rect;
-                match Video::start(captures, options, &screens[index], &conn, &ids, &out) {
+                match Video::start(captures, options, &screens[index], &conn, &ids, &out, &sent) {
                     Ok(started) => video = Some(started),
                     Err(err) => break Err(err),
                 }
@@ -614,6 +620,7 @@ impl Video {
         conn: &quinn::Connection,
         ids: &Arc<AtomicU32>,
         out: &tokio::sync::mpsc::UnboundedSender<ControlMessage>,
+        sent: &capture::Sent,
     ) -> anyhow::Result<Self> {
         let name = screen.info.name.clone();
         let capture = match captures.remove(&name) {
@@ -630,6 +637,7 @@ impl Video {
             stop.clone(),
             ids.clone(),
             out.clone(),
+            sent.clone(),
         );
         Ok(Self {
             name,
@@ -752,7 +760,14 @@ struct StatusFile {
 }
 
 impl StatusFile {
-    fn start(dir: std::path::PathBuf, mut session: LocalSession) -> Self {
+    /// Writes `session` every few seconds, with what `sent` says the video
+    /// sends and the connection's round trip.
+    fn start(
+        dir: std::path::PathBuf,
+        conn: quinn::Connection,
+        sent: capture::Sent,
+        mut session: LocalSession,
+    ) -> Self {
         // A request left from an earlier session must not end this one.
         local_session::remove(&dir);
         let folder = dir.clone();
@@ -764,6 +779,7 @@ impl StatusFile {
             loop {
                 if tick % local_session::REFRESH_SECS == 0 {
                     session.updated = unix_now();
+                    session.stats = sent_stats(&sent, &conn);
                     if let Err(err) = local_session::write(&folder, &session)
                         && !warned
                     {
@@ -793,6 +809,20 @@ impl Drop for StatusFile {
         self.task.abort();
         local_session::remove(&self.dir);
     }
+}
+
+/// What the video sends and the round trip, once the video has measured a
+/// second.
+fn sent_stats(sent: &capture::Sent, conn: &quinn::Connection) -> Option<SentStats> {
+    let (rates, (width, height)) = (*sent.lock().unwrap())?;
+    Some(SentStats {
+        width,
+        height,
+        fps: rates.fps,
+        bits_per_second: rates.bits_per_second,
+        encode_ms: rates.busy_per_frame.as_secs_f32() * 1000.0,
+        round_trip_ms: conn.rtt().as_secs_f32() * 1000.0,
+    })
 }
 
 /// Why a viewer on another protocol is refused, naming which side to update.

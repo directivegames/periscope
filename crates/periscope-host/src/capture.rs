@@ -9,17 +9,21 @@
 //! - Everywhere, `software`: the frame is copied to the CPU and OpenH264
 //!   encodes it. The fallback.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use periscope_core::stats::{self, Totals};
+use periscope_core::stats::{self, Rates, Totals};
 use periscope_core::video::{EncodedFrame, packetize};
 use periscope_core::wire::{ControlMessage, HostStats};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::screens::Screen;
+
+/// What the host sent over the last second, and the frame size, for the
+/// session file. `None` until the first second is up.
+pub type Sent = Arc<Mutex<Option<(Rates, (u32, u32))>>>;
 
 /// One encoded frame and what it cost.
 pub struct Encoded {
@@ -98,7 +102,7 @@ impl Capture {
     /// capture is broken and must be opened again.
     /// Frame ids come from `ids`, so they keep rising when the viewer
     /// switches screens and the stream starts again. `HostStats` go to
-    /// `out` about once a second.
+    /// `out` about once a second, and the same numbers into `sent`.
     pub fn stream(
         &mut self,
         conn: &quinn::Connection,
@@ -106,9 +110,10 @@ impl Capture {
         stop: &AtomicBool,
         ids: &AtomicU32,
         out: &UnboundedSender<ControlMessage>,
+        sent: &Sent,
     ) -> anyhow::Result<()> {
         self.source.start()?;
-        let result = self.stream_started(conn, want_keyframe, stop, ids, out);
+        let result = self.stream_started(conn, want_keyframe, stop, ids, out, sent);
         self.source.stop();
         result
     }
@@ -120,6 +125,7 @@ impl Capture {
         stop: &AtomicBool,
         ids: &AtomicU32,
         out: &UnboundedSender<ControlMessage>,
+        sent: &Sent,
     ) -> anyhow::Result<()> {
         let mut stats = Stats::new(self.source.describe());
 
@@ -147,7 +153,7 @@ impl Capture {
                 }
                 stats.add(frame.took, encoded.data.len(), frame.width, frame.height);
             }
-            stats.report(out);
+            stats.report(out, sent);
         }
         Ok(())
     }
@@ -162,17 +168,18 @@ pub fn spawn(
     stop: Arc<AtomicBool>,
     ids: Arc<AtomicU32>,
     out: UnboundedSender<ControlMessage>,
+    sent: Sent,
 ) -> std::thread::JoinHandle<Option<Capture>> {
-    std::thread::spawn(
-        move || match capture.stream(&conn, &want_keyframe, &stop, &ids, &out) {
+    std::thread::spawn(move || {
+        match capture.stream(&conn, &want_keyframe, &stop, &ids, &out, &sent) {
             Ok(()) => Some(capture),
             Err(err) => {
                 eprintln!("video stopped: {err:#}");
                 conn.close(1u32.into(), format!("video stopped: {err:#}").as_bytes());
                 None
             }
-        },
-    )
+        }
+    })
 }
 
 /// How often the log gets a line about the video.
@@ -205,11 +212,12 @@ impl Stats {
         self.size = (width, height);
     }
 
-    fn report(&mut self, out: &UnboundedSender<ControlMessage>) {
+    fn report(&mut self, out: &UnboundedSender<ControlMessage>, sent: &Sent) {
         let now = Instant::now();
         let since_sent = now - self.sent.0;
         if since_sent >= stats::PERIOD {
             let rates = self.totals.rates_since(&self.sent.1, since_sent);
+            *sent.lock().unwrap() = Some((rates, self.size));
             let _ = out.send(ControlMessage::HostStats(HostStats {
                 fps: rates.fps,
                 encode_ms: rates.busy_per_frame.as_secs_f32() * 1000.0,

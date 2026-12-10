@@ -6,6 +6,9 @@
 //! not been written for a while belongs to a host that stopped without
 //! cleaning up, and is ignored.
 //!
+//! The file also carries what the host sends: frame rate, bitrate,
+//! encode time and round trip.
+//!
 //! The viewer's Disconnect button asks the host to end the session by
 //! writing a second file beside it, naming the session it means.
 
@@ -14,20 +17,94 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
+use crate::stats;
+
 /// The file's name, in the host's status folder.
 pub const FILE_NAME: &str = "host-session.txt";
 
 /// The file that asks the host to end the session.
 pub const END_NAME: &str = "host-session-end.txt";
 
-/// How often the host writes the file again while a viewer is connected.
-pub const REFRESH_SECS: u64 = 10;
+/// How often the host writes the file again while a viewer is connected:
+/// often enough for its stats to be fresh.
+pub const REFRESH_SECS: u64 = 2;
 
-/// After this long without being written, the file is out of date.
-pub const STALE_SECS: u64 = 3 * REFRESH_SECS;
+/// After this long without being written, the file is out of date. Much
+/// longer than [`REFRESH_SECS`], so a slow disk does not hide the session.
+pub const STALE_SECS: u64 = 30;
+
+/// What the host sends to the viewer, measured over the last second.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SentStats {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+    pub bits_per_second: u64,
+    pub encode_ms: f32,
+    pub round_trip_ms: f32,
+}
+
+impl SentStats {
+    /// The line under the details, such as
+    /// "Sending 3840x2160  ·  59.8 fps  ·  14.2 Mbit/s  ·  encode 4.1 ms  ·  0.9 ms round trip".
+    pub fn line(&self) -> String {
+        let ms = |ms: f32| stats::milliseconds(std::time::Duration::from_secs_f32(ms / 1000.0));
+        let mut parts = Vec::new();
+        if self.width > 0 {
+            parts.push(format!("Sending {}x{}", self.width, self.height));
+        } else {
+            parts.push("Starting video".into());
+        }
+        if self.fps > 0.0 {
+            parts.push(format!("{:.1} fps", self.fps));
+            parts.push(stats::bitrate(self.bits_per_second));
+            parts.push(format!("encode {}", ms(self.encode_ms)));
+        } else if self.width > 0 {
+            parts.push("screen still".into());
+        }
+        parts.push(format!("{} round trip", ms(self.round_trip_ms)));
+        parts.join("  ·  ")
+    }
+
+    fn to_text(&self) -> String {
+        format!(
+            "size={}x{}\nfps={}\nbitrate={}\nencode_ms={}\nround_trip_ms={}\n",
+            self.width,
+            self.height,
+            self.fps,
+            self.bits_per_second,
+            self.encode_ms,
+            self.round_trip_ms,
+        )
+    }
+
+    /// The stats in `text`, or `None` if they are missing or damaged: a
+    /// host before 0.5.1 writes none.
+    fn parse(text: &str) -> Option<Self> {
+        let get = |key: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+        };
+        let float = |key: &str| {
+            get(key)?
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0 && *v < 1e6)
+        };
+        let (width, height) = get("size")?.split_once('x')?;
+        Some(Self {
+            width: width.parse().ok()?,
+            height: height.parse().ok()?,
+            fps: float("fps")?,
+            bits_per_second: get("bitrate")?.parse().ok()?,
+            encode_ms: float("encode_ms")?,
+            round_trip_ms: float("round_trip_ms")?,
+        })
+    }
+}
 
 /// One viewer connected to this computer's host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LocalSession {
     /// The viewer's computer name, as it gave it.
     pub viewer: String,
@@ -41,11 +118,13 @@ pub struct LocalSession {
     pub updated: u64,
     /// The host ignores the viewer's mouse, keyboard and copies.
     pub view_only: bool,
+    /// What the host sends, once it has measured it.
+    pub stats: Option<SentStats>,
 }
 
 impl LocalSession {
     pub fn to_text(&self) -> String {
-        format!(
+        let mut text = format!(
             "viewer={}\nversion={}\naddr={}\nsince={}\nupdated={}\nview_only={}\n",
             one_line(&self.viewer),
             one_line(self.app_version.as_deref().unwrap_or("")),
@@ -53,7 +132,11 @@ impl LocalSession {
             self.since,
             self.updated,
             u8::from(self.view_only),
-        )
+        );
+        if let Some(stats) = &self.stats {
+            text += &stats.to_text();
+        }
+        text
     }
 
     pub fn parse(text: &str) -> anyhow::Result<Self> {
@@ -77,6 +160,7 @@ impl LocalSession {
             since: number("since")?,
             updated: number("updated")?,
             view_only: get("view_only").unwrap_or("0") == "1",
+            stats: SentStats::parse(text),
         })
     }
 
@@ -217,6 +301,18 @@ mod tests {
             since: 1_000,
             updated: 1_720,
             view_only: true,
+            stats: None,
+        }
+    }
+
+    fn sent() -> SentStats {
+        SentStats {
+            width: 3840,
+            height: 2160,
+            fps: 59.8,
+            bits_per_second: 14_230_000,
+            encode_ms: 4.1,
+            round_trip_ms: 0.9,
         }
     }
 
@@ -232,6 +328,47 @@ mod tests {
             ..session()
         };
         assert_eq!(LocalSession::parse(&older.to_text()).unwrap(), older);
+        let with_stats = LocalSession {
+            stats: Some(sent()),
+            ..session()
+        };
+        assert_eq!(
+            LocalSession::parse(&with_stats.to_text()).unwrap(),
+            with_stats
+        );
+    }
+
+    #[test]
+    fn damaged_stats_are_left_out_and_the_session_still_reads() {
+        let text = LocalSession {
+            stats: Some(sent()),
+            ..session()
+        }
+        .to_text()
+        .replace("fps=59.8", "fps=NaN");
+        let read = LocalSession::parse(&text).unwrap();
+        assert_eq!(read.stats, None);
+        assert_eq!(read.viewer, session().viewer);
+    }
+
+    #[test]
+    fn the_stats_line_says_what_the_host_sends() {
+        assert_eq!(
+            sent().line(),
+            "Sending 3840x2160  ·  59.8 fps  ·  14.2 Mbit/s  ·  encode 4.1 ms  ·  0.9 ms round trip"
+        );
+        let still = SentStats { fps: 0.0, ..sent() };
+        assert_eq!(
+            still.line(),
+            "Sending 3840x2160  ·  screen still  ·  0.9 ms round trip"
+        );
+        let starting = SentStats {
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            ..sent()
+        };
+        assert_eq!(starting.line(), "Starting video  ·  0.9 ms round trip");
     }
 
     #[test]

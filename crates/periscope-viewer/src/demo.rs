@@ -111,5 +111,13 @@ pub fn local_session() -> LocalSession {
         since: now.saturating_sub(12 * 60 + 20),
         updated: now,
         view_only: false,
+        stats: Some(periscope_core::local_session::SentStats {
+            width: 2560,
+            height: 1440,
+            fps: 59.8,
+            bits_per_second: 11_400_000,
+            encode_ms: 3.6,
+            round_trip_ms: 0.8,
+        }),
     }
 }
