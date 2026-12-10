@@ -2,6 +2,24 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## 0.6.0 (2026-12-10)
+
+- Fixes from a review of the whole code. This version works with 0.5.0, so the two computers can be updated one at a time.
+- Video recovers by itself. A picture that froze while the title showed 0 fps after lost video, a lost last piece of a frame on a still screen, and decoder errors all ask the host for a fresh picture again until one arrives. If the GPU decoder keeps failing, the session switches to the software decoder.
+- When the network falls behind, the host skips frames instead of queuing them, so latency does not grow.
+- After three wrong pairing codes the host changes its code and pauses pairing: for 30 seconds first, then longer each time, up to an hour. Paired viewers are not affected.
+- Keys and mouse buttons are let go when a viewer leaves, and when a session window loses focus or closes, so none stay stuck down.
+- Clicks follow a change of resolution, scaling or monitors during a session.
+- Sessions keep running when the list is closed.
+- On the host computer, the "connected to this computer" banner shows what the host sends: size, frame rate, bitrate, encode time and round trip.
+- The list starts a session for a paired host with that host's fingerprint, so a different computer at the same address is refused. The new `--fingerprint` option does the same from the command line.
+- Clipboard: a newer text copy wins over files or an image still on the way. Each session keeps received files in a folder of its own, and incoming copies have limits and time out.
+- Updates check the downloaded setup again just before it runs, and download only over https. On a Mac the host swaps in a new version only when no viewer is connected.
+- The Windows setup starts the host service again if setup fails or is cancelled, and always installs in Program Files.
+- The host service checks who owns its folders, and makes them afresh if someone else could change them. Paired viewers then pair again.
+- A damaged certificate or key is reported when Periscope starts, naming the files, instead of failing when connecting.
+- Builds made with `cargo build --release` no longer look for updates; only release builds do.
+
 ## 0.5.0 (2026-12-10)
 
 - A session's window title shows the frame rate, bitrate and round trip, updated every second.
