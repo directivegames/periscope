@@ -33,21 +33,26 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use periscope_core::identity::{self, Fingerprint, Identity};
 use periscope_core::local_session::{self, LocalSession, SentStats};
-use periscope_core::pairing::{Pairing, Role};
+use periscope_core::pairing::{Pairing, Role, Throttle};
 use periscope_core::trust::TrustStore;
 use periscope_core::wire::{self, ControlMessage};
 use periscope_core::{ALPN, DEFAULT_PORT, PROTOCOL_VERSION};
 
-/// Failed pairings allowed with one code before the host makes a new one.
-/// Each failure is one guess out of a million.
-const PAIRING_ATTEMPTS: u32 = 3;
+/// How long a viewer has from connecting to sending `Hello`. The host
+/// serves one connection at a time, so a peer that stalls must not hold it.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long a viewer has from connecting to being let in.
-const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long pairing may take. A person types the code, hence minutes.
+const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How often the host reads the screen layout again during a session, so
+/// clicks follow a change of resolution, scale or screens.
+const SCREEN_REFRESH: Duration = Duration::from_secs(2);
 
 struct Options {
     port: u16,
@@ -73,7 +78,8 @@ struct Host {
     /// Where the pairing code is written as well as printed, for
     /// `periscope-host service code`.
     code_file: Option<std::path::PathBuf>,
-    failed_pairings: u32,
+    /// Slows down anyone guessing the code.
+    throttle: Throttle,
     /// The note that says macOS has asked for permission to send input:
     /// see [`input`].
     asked_for_input: std::path::PathBuf,
@@ -224,7 +230,7 @@ async fn run() -> anyhow::Result<()> {
         fingerprint: identity.fingerprint(),
         trusted,
         code_file: None,
-        failed_pairings: 0,
+        throttle: Throttle::new(),
         asked_for_input: dir.join("asked-for-accessibility.txt"),
     };
     if options.service_helper {
@@ -313,10 +319,16 @@ async fn run() -> anyhow::Result<()> {
         };
         let Some(incoming) = incoming else { break };
         let peer = incoming.remote_address();
-        let conn = match incoming.await {
-            Ok(conn) => conn,
-            Err(err) => {
+        // Connections are served one at a time, so a slow one must not
+        // hold the host.
+        let conn = match tokio::time::timeout(HELLO_TIMEOUT, incoming).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(err)) => {
                 eprintln!("{peer}: handshake failed: {err:#}");
+                continue;
+            }
+            Err(_) => {
+                eprintln!("{peer}: handshake took too long");
                 continue;
             }
         };
@@ -451,17 +463,9 @@ async fn serve(
     options: &Options,
     captures: &mut HashMap<String, capture::Capture>,
 ) -> anyhow::Result<()> {
-    // The host serves one viewer at a time, so a viewer that stops
-    // answering must not hold it for long. Pairing waits for a person to
-    // type the code, hence minutes rather than seconds.
-    let (mut send, mut recv, viewer) =
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&conn, host)).await {
-            Ok(result) => result?,
-            Err(_) => {
-                conn.close(1u32.into(), b"handshake took too long");
-                bail!("handshake took too long");
-            }
-        };
+    // The host serves one viewer at a time, so `handshake` gives each step
+    // its own time limit.
+    let (mut send, mut recv, viewer) = handshake(&conn, host).await?;
 
     // What the video thread sends, for the status file.
     let sent = capture::Sent::default();
@@ -482,11 +486,10 @@ async fn serve(
     );
 
     // Screens may have come or gone since the last viewer.
-    let screens = screens::list()?;
-    let mut current = 0;
+    let mut screens = screens::list()?;
     let welcome = ControlMessage::Welcome {
         screens: screens.iter().map(|s| s.info.clone()).collect(),
-        current: current as u32,
+        current: 0,
         app_version: env!("CARGO_PKG_VERSION").into(),
         os: periscope_core::keys::this_os().into(),
     };
@@ -502,37 +505,43 @@ async fn serve(
         }
     });
 
-    let rect = Arc::new(Mutex::new(screens[current].rect));
+    // The screen being shown, by name: the list is read again during the
+    // session, and its order can change.
+    let mut shown = screens[0].info.name.clone();
+    let rect = Arc::new(Mutex::new(screens[0].rect));
     let ids = Arc::new(AtomicU32::new(0));
     // `None` only if starting another screen failed, which ends the session.
-    let mut video = Some(Video::start(
-        captures,
-        options,
-        &screens[current],
-        &conn,
-        &ids,
-        &out,
-        &sent,
-    )?);
+    let mut video =
+        Some(Video::start(captures, options, &screens[0], &conn, &ids, &out, &sent).await?);
     let input =
         (!options.view_only).then(|| input::spawn(rect.clone(), host.asked_for_input.clone()));
     // Until the session ends, which drops it.
     let _awake = awake::KeepAwake::start("Periscope: a viewer is connected");
     let stop_cursor = Arc::new(AtomicBool::new(false));
     let cursor = cursor::spawn(rect.clone(), out.clone(), stop_cursor.clone());
-    let clipboard = options.clipboard.then(|| {
+    let clipboard_folder = if options.clipboard {
+        match clipboard_folder(options) {
+            Ok(folder) => Some(folder),
+            Err(err) => {
+                println!("Not sharing the clipboard: {err:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let clipboard = clipboard_folder.map(|folder| {
         let out = out.clone();
         // A host that is only viewed takes nothing from the viewer.
-        periscope_clipboard::Sharing::start(
-            conn.clone(),
-            clipboard_folder(options),
-            !options.view_only,
-            move |text| {
-                let _ = out.send(ControlMessage::Clipboard { text });
-            },
-        )
+        periscope_clipboard::Sharing::start(conn.clone(), folder, !options.view_only, move |text| {
+            let _ = out.send(ControlMessage::Clipboard { text });
+        })
     });
 
+    let mut refresh = tokio::time::interval(SCREEN_REFRESH);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick comes at once, and the list is fresh.
+    refresh.tick().await;
     let result = loop {
         let message = tokio::select! {
             message = read_message(&mut recv) => message,
@@ -540,6 +549,24 @@ async fn serve(
                 println!("The session was ended from this computer.");
                 conn.close(ENDED_HERE.into(), b"the session was ended at the host");
                 break Ok(());
+            }
+            _ = refresh.tick() => {
+                // Keep the old list if this fails: it is read again soon.
+                if let Ok(Ok(fresh)) = tokio::task::spawn_blocking(screens::list).await {
+                    screens = fresh;
+                    if let Some(screen) = screens.iter().find(|s| s.info.name == shown) {
+                        let mut rect = rect.lock().unwrap();
+                        if *rect != screen.rect {
+                            *rect = screen.rect;
+                            let r = screen.rect;
+                            println!(
+                                "Screen {shown} is now {}x{} at {},{}",
+                                r.width, r.height, r.x, r.y
+                            );
+                        }
+                    }
+                }
+                continue;
             }
         };
         match message {
@@ -555,7 +582,7 @@ async fn serve(
             }
             Ok(ControlMessage::SelectScreen { index }) => {
                 let index = index as usize;
-                if index >= screens.len() || index == current {
+                if index >= screens.len() || screens[index].info.name == shown {
                     continue;
                 }
                 if let Some(video) = video.take() {
@@ -567,9 +594,12 @@ async fn serve(
                     index: index as u32,
                     first_frame: ids.load(Ordering::Relaxed),
                 });
-                current = index;
+                shown = screens[index].info.name.clone();
                 *rect.lock().unwrap() = screens[index].rect;
-                match Video::start(captures, options, &screens[index], &conn, &ids, &out, &sent) {
+                // Opening a screen can take a while, so it runs off this task.
+                match Video::start(captures, options, &screens[index], &conn, &ids, &out, &sent)
+                    .await
+                {
                     Ok(started) => video = Some(started),
                     Err(err) => break Err(err),
                 }
@@ -613,7 +643,7 @@ struct Video {
 
 impl Video {
     /// Starts streaming `screen`, with a capture from `captures` or a new one.
-    fn start(
+    async fn start(
         captures: &mut HashMap<String, capture::Capture>,
         options: &Options,
         screen: &screens::Screen,
@@ -625,7 +655,13 @@ impl Video {
         let name = screen.info.name.clone();
         let capture = match captures.remove(&name) {
             Some(capture) => capture,
-            None => capture::Capture::open(options.video, screen)?,
+            None => {
+                // Opening waits for the first image, for up to 2 seconds.
+                let (settings, screen) = (options.video, screen.clone());
+                tokio::task::spawn_blocking(move || capture::Capture::open(settings, &screen))
+                    .await
+                    .context("opening the screen failed")??
+            }
         };
         // A new viewer, or a viewer on a new screen, starts from a keyframe.
         let want_keyframe = Arc::new(AtomicBool::new(true));
@@ -668,14 +704,26 @@ struct Viewer {
 }
 
 /// From the viewer's `Hello` to just before `Welcome`: checks the protocol,
-/// and pairs if the viewer is new or asks to.
+/// and pairs if the viewer is new or asks to. Each step has its own time
+/// limit, as the host serves one connection at a time.
 async fn handshake(
     conn: &quinn::Connection,
     host: &mut Host,
 ) -> anyhow::Result<(quinn::SendStream, quinn::RecvStream, Viewer)> {
     let viewer = peer_fingerprint(conn)?;
-    let (mut send, mut recv) = conn.accept_bi().await?;
-    let (name, pair, version) = match read_message(&mut recv).await? {
+    let hello = async {
+        let (send, mut recv) = conn.accept_bi().await?;
+        let hello = read_message(&mut recv).await?;
+        anyhow::Ok((send, recv, hello))
+    };
+    let (mut send, mut recv, hello) = match tokio::time::timeout(HELLO_TIMEOUT, hello).await {
+        Ok(result) => result?,
+        Err(_) => {
+            conn.close(1u32.into(), b"no hello in time");
+            bail!("the viewer did not say hello in time");
+        }
+    };
+    let (name, pair, version) = match hello {
         ControlMessage::Hello {
             protocol_version,
             name,
@@ -694,6 +742,12 @@ async fn handshake(
     let name_and_version = format!("{name} (Periscope {version})");
 
     if pair || host.trusted.get(viewer).is_none() {
+        // After too many wrong codes, say no at once: no code window, and
+        // no wait that would hold the host.
+        if let Err(wait) = host.throttle.check(Instant::now()) {
+            println!("{name_and_version} asks to pair, but pairing is paused.");
+            return Err(refuse(conn, &mut send, paused(wait)).await);
+        }
         send.write_all(&ControlMessage::NeedPairing.encode())
             .await?;
         println!(
@@ -702,20 +756,27 @@ async fn handshake(
         );
         // Open while the person at the viewer types the code.
         let window = code_window::CodeWindow::open(&name, &version, &host.code);
-        let paired = pair_with(host, viewer, &mut send, &mut recv).await;
+        let paired = tokio::time::timeout(
+            PAIRING_TIMEOUT,
+            pair_with(host, viewer, &mut send, &mut recv),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("pairing took too long")));
         drop(window);
+        // A wrong code, a timeout and a dropped connection all count.
         if let Err(err) = paired {
-            host.failed_pairings += 1;
-            // Slow down guessing, and change the code after a few misses.
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            if host.failed_pairings >= PAIRING_ATTEMPTS {
+            let mut reason = format!("{err:#}");
+            if host.throttle.failed(Instant::now()) {
                 host.code = pairing_code(&host.provider)?;
-                host.failed_pairings = 0;
                 host.show_code("Too many failed pairings. New pairing code");
+                if let Err(wait) = host.throttle.check(Instant::now()) {
+                    println!("{}", paused(wait));
+                    reason = format!("{reason}. {}", paused(wait));
+                }
             }
-            return Err(refuse(conn, &mut send, format!("{err:#}")).await);
+            return Err(refuse(conn, &mut send, reason).await);
         }
-        host.failed_pairings = 0;
+        host.throttle.succeeded();
         host.trusted.add(viewer, &name)?;
         println!(
             "Paired with {name_and_version}, fingerprint {}",
@@ -728,6 +789,25 @@ async fn handshake(
         );
     }
     Ok((send, recv, Viewer { name, version }))
+}
+
+/// Why pairing is refused while it is paused, in plain words.
+fn paused(wait: Duration) -> String {
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    let time = if seconds < 60 {
+        plural(seconds.max(1), "second")
+    } else {
+        plural(seconds.div_ceil(60), "minute")
+    };
+    format!("Too many wrong pairing codes. Pairing is paused for {time}.")
+}
+
+fn plural(count: u64, unit: &str) -> String {
+    if count == 1 {
+        format!("1 {unit}")
+    } else {
+        format!("{count} {unit}s")
+    }
 }
 
 /// Where this host says who is connected: see [`local_session`].
@@ -843,14 +923,14 @@ fn mismatch(protocol: u32, viewer_version: &str) -> String {
     )
 }
 
-/// Where copies of files from the viewer go, ready to paste. The service
-/// decides for its host: on Windows it runs as SYSTEM, whose temp folder the
-/// person at the screen cannot open.
-fn clipboard_folder(options: &Options) -> std::path::PathBuf {
+/// Where copies of files from the viewer go, ready to paste, made ready
+/// for this session. The service decides for its host: on Windows it runs
+/// as SYSTEM, whose temp folder the person at the screen cannot open.
+fn clipboard_folder(options: &Options) -> anyhow::Result<std::path::PathBuf> {
     if options.service_helper {
         service::clipboard_folder()
     } else {
-        std::env::temp_dir().join("periscope-clipboard")
+        service::user_clipboard_folder()
     }
 }
 
@@ -927,4 +1007,23 @@ async fn read_message(recv: &mut quinn::RecvStream) -> anyhow::Result<ControlMes
     let mut buf = vec![0u8; wire::decode_len(len)?];
     recv.read_exact(&mut buf).await?;
     ControlMessage::decode(&buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_paused_pairing_says_how_long_in_plain_words() {
+        let says = |secs| paused(Duration::from_secs(secs));
+        assert_eq!(
+            says(120),
+            "Too many wrong pairing codes. Pairing is paused for 2 minutes."
+        );
+        assert!(says(30).ends_with("for 30 seconds."));
+        assert!(says(1).ends_with("for 1 second."));
+        assert!(says(60).ends_with("for 1 minute."));
+        assert!(says(61).ends_with("for 2 minutes."));
+        assert!(paused(Duration::from_millis(1500)).ends_with("for 2 seconds."));
+    }
 }

@@ -21,11 +21,19 @@ use convert::Converter;
 use duplication::Duplication;
 use encoder::Encoder;
 
+/// How long a keyframe asked of the encoder may take to come out before
+/// it is asked for again.
+const KEYFRAME_WAIT: Duration = Duration::from_millis(500);
+
 pub struct GpuSource {
     duplication: Duplication,
     converter: Option<Converter>,
     encoder: Option<Encoder>,
     max_width: Option<u32>,
+    /// When the encoder was last asked for a keyframe that has not come out.
+    keyframe_asked: Option<Instant>,
+    /// How long the last frame took, for output that comes out late.
+    last_took: Duration,
 }
 
 // The D3D11 device is made thread-safe (`SetMultithreadProtected`) and the
@@ -51,6 +59,8 @@ impl GpuSource {
             converter: None,
             encoder: None,
             max_width,
+            keyframe_asked: None,
+            last_took: Duration::ZERO,
         };
         anyhow::ensure!(source.prepare()?, "the screen sent no image");
         Ok(source)
@@ -110,21 +120,54 @@ impl Source for GpuSource {
 
     fn next(&mut self, want_keyframe: &AtomicBool, wait: Duration) -> anyhow::Result<Vec<Encoded>> {
         let fresh = self.duplication.next(wait)?;
-        let keyframe = want_keyframe.swap(false, Ordering::Relaxed);
+        // A keyframe asked for a moment ago may still be on its way.
+        let asked = self
+            .keyframe_asked
+            .is_some_and(|at| at.elapsed() < KEYFRAME_WAIT);
+        let keyframe = want_keyframe.load(Ordering::Relaxed) && !asked;
         if !fresh && !keyframe {
-            return Ok(Vec::new());
+            // A slow frame comes out after `encode` stops waiting: send it
+            // now, not with the next change of the screen.
+            let frames = match self.encoder.as_mut() {
+                Some(encoder) => encoder.collect()?,
+                None => Vec::new(),
+            };
+            return Ok(self.finish(frames, self.last_took, want_keyframe));
         }
         let started = Instant::now();
+        // An encoder that refused, or that was asked before and made none,
+        // will not make one on request. A new encoder starts with one.
+        let refuses = self.encoder.as_ref().is_some_and(|e| !e.makes_keyframes())
+            || self.keyframe_asked.is_some();
+        if keyframe && refuses {
+            self.encoder = None;
+        }
         if !self.prepare()? {
             return Ok(Vec::new());
         }
         let converter = self.converter.as_mut().expect("made in prepare");
         let encoder = self.encoder.as_mut().expect("made in prepare");
         let nv12 = converter.convert()?;
-        let (width, height) = encoder.size();
         let frames = encoder.encode(nv12, keyframe)?;
-        let took = started.elapsed();
-        Ok(frames
+        if keyframe {
+            self.keyframe_asked = Some(Instant::now());
+        }
+        self.last_took = started.elapsed();
+        Ok(self.finish(frames, self.last_took, want_keyframe))
+    }
+}
+
+impl GpuSource {
+    /// Wraps the encoder's output. The keyframe request is cleared only
+    /// once a keyframe has come out.
+    fn finish(
+        &mut self,
+        frames: Vec<Vec<u8>>,
+        took: Duration,
+        want_keyframe: &AtomicBool,
+    ) -> Vec<Encoded> {
+        let (width, height) = self.encoder.as_ref().map_or((0, 0), |e| e.size());
+        let frames: Vec<Encoded> = frames
             .into_iter()
             .map(|data| Encoded {
                 keyframe: h264::is_keyframe(&data),
@@ -133,6 +176,11 @@ impl Source for GpuSource {
                 height,
                 took,
             })
-            .collect())
+            .collect();
+        if frames.iter().any(|f| f.keyframe) {
+            want_keyframe.store(false, Ordering::Relaxed);
+            self.keyframe_asked = None;
+        }
+        frames
     }
 }

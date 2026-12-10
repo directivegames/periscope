@@ -29,19 +29,21 @@ use anyhow::{Context, bail};
 
 use super::code_file;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
-    ERROR_SUCCESS, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LocalFree, NO_ERROR, SetHandleInformation,
-    WAIT_OBJECT_0,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_DOES_NOT_EXIST,
+    ERROR_SERVICE_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL,
+    LocalFree, NO_ERROR, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authentication::Identity::SendSAS;
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    SetNamedSecurityInfoW,
 };
 use windows::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, DuplicateTokenEx, GetSecurityDescriptorDacl,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-    SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, TokenSessionId,
+    ACL, DACL_SECURITY_INFORMATION, DuplicateTokenEx, GetSecurityDescriptorDacl, IsWellKnownSid,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SecurityImpersonation, SetFileSecurityW, SetTokenInformation,
+    TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary,
+    TokenSessionId, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD, RegDeleteKeyValueW, RegGetValueW,
@@ -79,6 +81,14 @@ const CTRL_ALT_DEL_EVENT: PCWSTR = w!("Global\\periscope-ctrl-alt-del");
 const POLICY_KEY: PCWSTR = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System");
 const POLICY_VALUE: PCWSTR = w!("SoftwareSASGeneration");
 const POLICY_SERVICES: u32 = 1;
+/// Who may open the service's data folder: SYSTEM and administrators. The
+/// host's private key is there.
+const DATA_FOLDER: PCWSTR = w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+/// Who may open the clipboard folder: SYSTEM and administrators, and users
+/// may read what is in it, to paste it.
+const CLIPBOARD_FOLDER: PCWSTR = w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)");
+/// How deep `untrusted` looks into a folder. Deeper means planted.
+const MAX_DEPTH: usize = 8;
 /// How long to wait before starting a host that stopped by itself again.
 const RESTART_DELAY: Duration = Duration::from_secs(5);
 /// The log is started afresh, keeping one old copy, beyond this size.
@@ -103,13 +113,18 @@ pub fn data_dir() -> PathBuf {
         .join("periscope")
 }
 
-/// Where copies of files from the viewer go, ready to paste. The host runs
-/// as SYSTEM, whose temp folder the person at the screen cannot open.
-pub fn clipboard_folder() -> PathBuf {
-    std::env::var_os("ProgramData")
+/// Where copies of files from the viewer go, ready to paste, made safe to
+/// use. The host runs as SYSTEM, whose temp folder the person at the screen
+/// cannot open.
+pub fn clipboard_folder() -> anyhow::Result<PathBuf> {
+    let dir = std::env::var_os("ProgramData")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-        .join("periscope-clipboard")
+        .join("periscope-clipboard");
+    if let Some(moved) = prepare_folder(&dir, CLIPBOARD_FOLDER)? {
+        println!("WARNING: {moved}");
+    }
+    Ok(dir)
 }
 
 /// Nothing to check: the service starts the host only where it can run.
@@ -218,8 +233,9 @@ fn install(host_args: &[String]) -> anyhow::Result<()> {
     }
 
     let dir = data_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("could not make {}", dir.display()))?;
-    protect(&dir)?;
+    if let Some(moved) = prepare_folder(&dir, DATA_FOLDER)? {
+        println!("WARNING: {moved} Paired viewers start afresh.");
+    }
     if let Err(err) = allow_ctrl_alt_del(&dir) {
         eprintln!("Could not let the service send Ctrl+Alt+Del: {err:#}");
     }
@@ -412,8 +428,16 @@ fn ctrl_alt_del_event() -> anyhow::Result<HANDLE> {
             bInheritHandle: false.into(),
         };
         let event = CreateEventW(Some(&attributes), false, false, CTRL_ALT_DEL_EVENT);
+        // Read at once, before another call changes it.
+        let existed = GetLastError() == ERROR_ALREADY_EXISTS;
         LocalFree(Some(HLOCAL(descriptor.0)));
-        event.context("could not make the Ctrl+Alt+Del event")
+        let event = event.context("could not make the Ctrl+Alt+Del event")?;
+        if existed {
+            // Someone else made it, with permissions of their own choosing.
+            let _ = CloseHandle(event);
+            bail!("another program made the Ctrl+Alt+Del event first");
+        }
+        Ok(event)
     }
 }
 
@@ -452,22 +476,36 @@ fn netsh(args: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Lets only SYSTEM and administrators into `dir` and what is in it: the
-/// host's private key is there.
-fn protect(dir: &Path) -> anyhow::Result<()> {
-    unsafe {
+/// A security descriptor made from SDDL, freed when dropped.
+struct Descriptor(PSECURITY_DESCRIPTOR);
+
+impl Descriptor {
+    fn new(sddl: PCWSTR) -> anyhow::Result<Self> {
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
-            1,
-            &mut descriptor,
-            None,
-        )
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, &mut descriptor, None)
+        }
         .context("could not build the folder's permissions")?;
+        Ok(Self(descriptor))
+    }
+}
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        unsafe {
+            LocalFree(Some(HLOCAL(self.0.0)));
+        }
+    }
+}
+
+/// Gives `dir` and what is in it the permissions in `sddl`.
+fn protect(dir: &Path, sddl: PCWSTR) -> anyhow::Result<()> {
+    let descriptor = Descriptor::new(sddl)?;
+    unsafe {
         let mut present = Default::default();
         let mut defaulted = Default::default();
         let mut dacl: *mut ACL = std::ptr::null_mut();
-        let result = GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+        GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted)
             .and_then(|()| {
                 SetNamedSecurityInfoW(
                     &HSTRING::from(dir.as_os_str()),
@@ -479,10 +517,196 @@ fn protect(dir: &Path) -> anyhow::Result<()> {
                     None,
                 )
                 .ok()
-            });
-        LocalFree(Some(HLOCAL(descriptor.0)));
-        result.with_context(|| format!("could not limit who can open {}", dir.display()))
+            })
+            .with_context(|| format!("could not limit who can open {}", dir.display()))
     }
+}
+
+/// Gives `dir` alone the permissions in `sddl`. Unlike [`protect`], this
+/// does not touch what is inside, so it follows no link that may be there.
+fn protect_folder_only(dir: &Path, sddl: PCWSTR) -> anyhow::Result<()> {
+    let descriptor = Descriptor::new(sddl)?;
+    unsafe {
+        SetFileSecurityW(
+            &HSTRING::from(dir.as_os_str()),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor.0,
+        )
+    }
+    .ok()
+    .with_context(|| format!("could not limit who can open {}", dir.display()))
+}
+
+/// Makes `dir` with the permissions in `sddl` from the start, so it never
+/// has the permissions of ProgramData, where every user may add files.
+fn create_folder(dir: &Path, sddl: PCWSTR) -> anyhow::Result<()> {
+    // Not in the parts of the `windows` crate this workspace turns on.
+    windows_core::link!("kernel32.dll" "system" fn CreateDirectoryW(path: PCWSTR, attributes: *const SECURITY_ATTRIBUTES) -> windows_core::BOOL);
+    let descriptor = Descriptor::new(sddl)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0.0,
+        bInheritHandle: false.into(),
+    };
+    let path = HSTRING::from(dir.as_os_str());
+    unsafe { CreateDirectoryW(PCWSTR(path.as_ptr()), &attributes) }
+        .ok()
+        .with_context(|| format!("could not make {}", dir.display()))
+}
+
+/// A folder [`prepare_folder`] found unsafe and moved aside.
+struct MovedAside {
+    from: PathBuf,
+    to: PathBuf,
+    why: String,
+}
+
+impl std::fmt::Display for MovedAside {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} was not safe to use ({}), so it was moved to {} and made again.",
+            self.from.display(),
+            self.why,
+            self.to.display()
+        )
+    }
+}
+
+/// Makes sure `dir` is a folder that only SYSTEM and administrators
+/// control, with the permissions in `sddl`. Any user may make folders in
+/// ProgramData, so a folder found there may have been planted. A link is
+/// removed. A folder that someone else owns, or that holds anything someone
+/// else owns or any link, is moved aside, and the folder is made again.
+fn prepare_folder(dir: &Path, sddl: PCWSTR) -> anyhow::Result<Option<MovedAside>> {
+    let mut moved = None;
+    match std::fs::symlink_metadata(dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("could not look at {}", dir.display()));
+        }
+        Ok(meta) if is_link(&meta) => {
+            // This removes the link, not what it points to.
+            std::fs::remove_dir(dir)
+                .or_else(|_| std::fs::remove_file(dir))
+                .with_context(|| format!("could not remove the link at {}", dir.display()))?;
+            println!("Removed a link at {}", dir.display());
+        }
+        Ok(meta) => {
+            let why = if !meta.is_dir() {
+                Some("it is not a folder".to_string())
+            } else if !owned_by_system_or_admins(dir) {
+                Some("it belongs to someone else".to_string())
+            } else {
+                // Lock it first, so nothing new can appear while looking.
+                protect_folder_only(dir, sddl)?;
+                untrusted(dir, 0)
+            };
+            let Some(why) = why else {
+                protect(dir, sddl)?;
+                return Ok(None);
+            };
+            moved = Some(MovedAside {
+                from: dir.to_path_buf(),
+                to: move_aside(dir)?,
+                why,
+            });
+        }
+    }
+    create_folder(dir, sddl)?;
+    Ok(moved)
+}
+
+/// Whether this is a link of any kind: a symbolic link, a junction or
+/// another reparse point.
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// What is wrong inside `dir`, if anything: a link, or something owned by
+/// someone other than SYSTEM or administrators. Anything that cannot be
+/// read counts as wrong.
+fn untrusted(dir: &Path, depth: usize) -> Option<String> {
+    if depth >= MAX_DEPTH {
+        return Some(format!("{} is nested too deep", dir.display()));
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => return Some(format!("could not list {}: {err}", dir.display())),
+    };
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(err) => return Some(format!("could not list {}: {err}", dir.display())),
+        };
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) => return Some(format!("could not look at {}: {err}", path.display())),
+        };
+        if is_link(&meta) {
+            return Some(format!("{} is a link", path.display()));
+        }
+        if !owned_by_system_or_admins(&path) {
+            return Some(format!("{} belongs to someone else", path.display()));
+        }
+        if meta.is_dir()
+            && let Some(why) = untrusted(&path, depth + 1)
+        {
+            return Some(why);
+        }
+    }
+    None
+}
+
+/// Whether SYSTEM or the Administrators group owns `path`. What the
+/// service makes is owned by one of them.
+fn owned_by_system_or_admins(path: &Path) -> bool {
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        let result = GetNamedSecurityInfoW(
+            &HSTRING::from(path.as_os_str()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            &mut descriptor,
+        );
+        if result != ERROR_SUCCESS {
+            return false;
+        }
+        let trusted = IsWellKnownSid(owner, WinLocalSystemSid).as_bool()
+            || IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool();
+        LocalFree(Some(HLOCAL(descriptor.0)));
+        trusted
+    }
+}
+
+/// Renames `dir` to a dated name beside it, and returns that name.
+fn move_aside(dir: &Path) -> anyhow::Result<PathBuf> {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut last = None;
+    for n in 0..10 {
+        let suffix = if n == 0 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let to = dir.with_file_name(format!("{name}.untrusted-{now}{suffix}"));
+        match std::fs::rename(dir, &to) {
+            Ok(()) => return Ok(to),
+            Err(err) => last = Some(err),
+        }
+    }
+    Err(last.expect("tried at least once"))
+        .with_context(|| format!("could not move {} aside", dir.display()))
 }
 
 /// Builds a Windows command line, quoting arguments the way programs
@@ -619,11 +843,23 @@ fn set_status(state: SERVICE_STATUS_CURRENT_STATE) {
 /// Keeps one host running in the session that has the console, until the
 /// service is told to stop.
 fn supervise(dir: &Path, host_args: &[String]) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("could not make {}", dir.display()))?;
-    protect(dir)?;
+    let moved = prepare_folder(dir, DATA_FOLDER)?;
     let exe = std::env::current_exe().context("could not find this program's path")?;
-    let ctrl_alt_del = ctrl_alt_del_event()?;
     log(dir, "started");
+    if let Some(moved) = moved {
+        log(
+            dir,
+            &format!("WARNING: {moved} Paired viewers and the host's identity start afresh."),
+        );
+    }
+    // Without the event the host runs on, but cannot press Ctrl+Alt+Del.
+    let ctrl_alt_del = match ctrl_alt_del_event() {
+        Ok(event) => Some(event),
+        Err(err) => {
+            log(dir, &format!("running without Ctrl+Alt+Del: {err:#}"));
+            None
+        }
+    };
     let mut helper: Option<Helper> = None;
     let mut last_start: Option<Instant> = None;
     while !STOP.load(Ordering::Relaxed) {
@@ -652,6 +888,10 @@ fn supervise(dir: &Path, host_args: &[String]) -> anyhow::Result<()> {
             }
         }
         // Wait for the host to ask for Ctrl+Alt+Del, for half a second.
+        let Some(ctrl_alt_del) = ctrl_alt_del else {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        };
         if unsafe { WaitForSingleObject(ctrl_alt_del, 500) } == WAIT_OBJECT_0 {
             if read_policy().is_some_and(|v| v & POLICY_SERVICES != 0) {
                 unsafe { SendSAS(false) };
@@ -664,8 +904,10 @@ fn supervise(dir: &Path, host_args: &[String]) -> anyhow::Result<()> {
             }
         }
     }
-    unsafe {
-        let _ = CloseHandle(ctrl_alt_del);
+    if let Some(event) = ctrl_alt_del {
+        unsafe {
+            let _ = CloseHandle(event);
+        }
     }
     drop(helper);
     log(dir, "stopped");

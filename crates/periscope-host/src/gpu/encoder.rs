@@ -38,7 +38,7 @@ use super::mf;
 /// How long to wait for the encoder to want a frame before calling it stuck.
 const STUCK: Duration = Duration::from_secs(2);
 /// How long to wait for a frame's output before returning. Later output is
-/// picked up on the next call.
+/// picked up by [`Encoder::collect`] or the next call.
 const OUTPUT_WAIT: Duration = Duration::from_millis(50);
 
 pub struct Encoder {
@@ -49,6 +49,8 @@ pub struct Encoder {
     /// Input the encoder has asked for and not been given yet.
     wanted: u32,
     provides_samples: bool,
+    /// Set when the encoder would not make a keyframe on request.
+    refused_keyframe: bool,
     /// SPS and PPS, put in front of keyframes that lack them.
     sequence_header: Option<Vec<u8>>,
     started: Instant,
@@ -69,6 +71,21 @@ impl Encoder {
     pub fn new(device: &ID3D11Device, luid: LUID, width: u32, height: u32) -> anyhow::Result<Self> {
         mf::com_init();
         let (transform, name) = find_encoder(luid)?;
+        Self::start(device, transform.clone(), name, width, height).inspect_err(|_| {
+            // Lets the encoder go, and ends any event wait already begun.
+            if let Ok(shutdown) = transform.cast::<IMFShutdown>() {
+                let _ = unsafe { shutdown.Shutdown() };
+            }
+        })
+    }
+
+    fn start(
+        device: &ID3D11Device,
+        transform: IMFTransform,
+        name: String,
+        width: u32,
+        height: u32,
+    ) -> anyhow::Result<Self> {
         let mut token = 0u32;
         let mut manager = None;
         unsafe { MFCreateDXGIDeviceManager(&mut token, &mut manager)? };
@@ -147,6 +164,7 @@ impl Encoder {
             stopped,
             wanted: 0,
             provides_samples,
+            refused_keyframe: false,
             sequence_header: None,
             started: Instant::now(),
             name,
@@ -162,6 +180,20 @@ impl Encoder {
 
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Whether the encoder makes a keyframe when asked. One that does not
+    /// must be made again: a new encoder starts with a keyframe.
+    pub fn makes_keyframes(&self) -> bool {
+        self.codec.is_some() && !self.refused_keyframe
+    }
+
+    /// Takes output that came after [`encode`](Self::encode) stopped
+    /// waiting, without giving the encoder a frame.
+    pub fn collect(&mut self) -> anyhow::Result<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        while self.poll(Duration::ZERO, &mut out)? {}
+        Ok(out)
     }
 
     /// Encodes one NV12 frame. Returns the frames that came out, usually
@@ -182,8 +214,11 @@ impl Encoder {
             }
         }
 
-        if keyframe && let Some(codec) = &self.codec {
-            mf::set_codec_u32(codec, "keyframe", &CODECAPI_AVEncVideoForceKeyFrame, 1);
+        if keyframe {
+            let forced = self.codec.as_ref().is_some_and(|codec| {
+                mf::set_codec_u32(codec, "keyframe", &CODECAPI_AVEncVideoForceKeyFrame, 1)
+            });
+            self.refused_keyframe |= !forced;
         }
         unsafe {
             let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)?;
@@ -413,8 +448,12 @@ fn find_encoder(luid: LUID) -> anyhow::Result<(IMFTransform, String)> {
             continue;
         };
         if found.is_err() {
-            let name = mf::string_attribute(&activate.cast()?, &MFT_FRIENDLY_NAME_Attribute)
-                .unwrap_or_else(|_| "hardware H.264 encoder".to_string());
+            // No `?` here: the list must be freed below.
+            let name = activate
+                .cast()
+                .ok()
+                .and_then(|a| mf::string_attribute(&a, &MFT_FRIENDLY_NAME_Attribute).ok())
+                .unwrap_or_else(|| "hardware H.264 encoder".to_string());
             match unsafe { activate.ActivateObject::<IMFTransform>() } {
                 Ok(transform) => found = Ok((transform, name)),
                 Err(err) => found = Err(anyhow::anyhow!("{name} would not start: {err}")),

@@ -300,8 +300,8 @@ fn screen_recording_allowed() -> bool {
 
 /// Copies of files from the viewer go to the temp folder of whoever the
 /// host runs as: the person at the screen.
-pub fn clipboard_folder() -> PathBuf {
-    std::env::temp_dir().join("periscope-clipboard")
+pub fn clipboard_folder() -> anyhow::Result<PathBuf> {
+    super::user_clipboard_folder()
 }
 
 pub fn request_ctrl_alt_del(_service_helper: bool) -> anyhow::Result<()> {

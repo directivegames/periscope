@@ -60,10 +60,15 @@ pub fn pack(high: u32, low: u32) -> u64 {
 
 /// Sets a codec setting. Encoders differ in what they support, so a
 /// setting they refuse is reported and skipped.
-pub fn set_codec_u32(codec: &ICodecAPI, name: &str, api: &GUID, value: u32) {
+/// Returns whether the encoder took it.
+pub fn set_codec_u32(codec: &ICodecAPI, name: &str, api: &GUID, value: u32) -> bool {
     let variant = variant(VT_UI4.0, VARIANT_0_0_0 { ulVal: value });
-    if let Err(err) = unsafe { codec.SetValue(api, &variant) } {
-        eprintln!("The encoder does not take {name} = {value}: {err}");
+    match unsafe { codec.SetValue(api, &variant) } {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!("The encoder does not take {name} = {value}: {err}");
+            false
+        }
     }
 }
 

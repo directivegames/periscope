@@ -1,9 +1,9 @@
 //! The screen as a D3D11 texture, from DXGI Desktop Duplication.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use windows::Win32::Foundation::{HMODULE, LUID};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -21,6 +21,10 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
+/// How long making the duplication again may fail before the screen
+/// counts as gone.
+const GIVE_UP: Duration = Duration::from_secs(10);
+
 pub struct Duplication {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -31,6 +35,11 @@ pub struct Duplication {
     /// `None` after the desktop switched (a UAC prompt, the lock screen),
     /// until it can be made again.
     duplication: Option<IDXGIOutputDuplication>,
+    /// While `duplication` is `None`: since when making it again has failed
+    /// for a reason other than the secure desktop.
+    failing_since: Option<Instant>,
+    /// Whether a failure to make it again was logged since it was lost.
+    logged: bool,
     /// The newest screen image, in our own texture so it outlives
     /// `ReleaseFrame` and can be encoded again as a keyframe.
     image: Option<ID3D11Texture2D>,
@@ -108,6 +117,8 @@ impl Duplication {
             adapter_luid: adapter_desc.AdapterLuid,
             screen_size,
             duplication: Some(duplication),
+            failing_since: None,
+            logged: false,
             image: None,
             image_size: (0, 0),
             generation: 0,
@@ -156,8 +167,26 @@ impl Duplication {
                 Ok(duplication) => {
                     println!("Got the screen image back");
                     self.duplication = Some(duplication);
+                    self.failing_since = None;
+                    self.logged = false;
                 }
-                Err(_) => std::thread::sleep(wait),
+                // The secure desktop, which only SYSTEM can reach. It goes
+                // when the person at the screen is done, so keep waiting.
+                Err(err) if err.code() == E_ACCESSDENIED => {
+                    self.failing_since = None;
+                    self.log_once("Waiting for the lock screen or UAC prompt to go: only the service can show it");
+                    std::thread::sleep(wait);
+                }
+                Err(err) => {
+                    let since = *self.failing_since.get_or_insert_with(Instant::now);
+                    self.log_once(&format!(
+                        "Could not get the screen image back, trying again: {err}"
+                    ));
+                    if since.elapsed() >= GIVE_UP {
+                        return Err(err).context("could not get the screen image back");
+                    }
+                    std::thread::sleep(wait);
+                }
             }
             return Ok(false);
         };
@@ -181,6 +210,14 @@ impl Duplication {
             let _ = duplication.ReleaseFrame();
         }
         copied
+    }
+
+    /// Logs why the screen image is not back, once each time it is lost.
+    fn log_once(&mut self, message: &str) {
+        if !self.logged {
+            println!("{message}");
+            self.logged = true;
+        }
     }
 
     /// Copies the newest image into `pixels` as BGRA, rows packed tight.
@@ -290,7 +327,7 @@ fn find_output(
             };
             let desc = unsafe { output.GetDesc()? };
             let device = String::from_utf16_lossy(&desc.DeviceName);
-            if desc.AttachedToDesktop.as_bool() && device.trim_end_matches(' ') == name {
+            if desc.AttachedToDesktop.as_bool() && device.trim_end_matches('\0') == name {
                 return Ok((adapter, output));
             }
         }

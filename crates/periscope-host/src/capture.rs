@@ -47,9 +47,10 @@ pub trait Source: Send {
     fn stop(&mut self) {}
 
     /// Waits up to `wait` for the screen to change and encodes it. If
-    /// `want_keyframe` is set, clears it and encodes the latest image as a
-    /// keyframe even if nothing changed. Returns no frames when there is
-    /// nothing to send. An error means the source is broken.
+    /// `want_keyframe` is set, encodes the latest image as a keyframe even
+    /// if nothing changed, and clears it once a keyframe is made. Returns no
+    /// frames when there is nothing to send. An error means the source is
+    /// broken.
     fn next(&mut self, want_keyframe: &AtomicBool, wait: Duration) -> anyhow::Result<Vec<Encoded>>;
 }
 
@@ -128,6 +129,7 @@ impl Capture {
         sent: &Sent,
     ) -> anyhow::Result<()> {
         let mut stats = Stats::new(self.source.describe());
+        let mut room = Room::default();
 
         while !stop.load(Ordering::Relaxed) {
             // The desktop sends no frames while nothing changes, so wake now
@@ -136,15 +138,24 @@ impl Capture {
                 .source
                 .next(want_keyframe, Duration::from_millis(100))?;
             for frame in frames {
+                // The id is taken only for a frame that is sent, so a
+                // skipped frame leaves no gap for the viewer to see.
                 let encoded = EncodedFrame {
-                    id: ids.fetch_add(1, Ordering::Relaxed),
+                    id: ids.load(Ordering::Relaxed),
                     keyframe: frame.keyframe,
                     data: frame.data,
                 };
                 let max = conn
                     .max_datagram_size()
                     .context("the viewer does not accept datagrams")?;
-                for datagram in packetize(&encoded, max)? {
+                let datagrams = packetize(&encoded, max)?;
+                let bytes = datagrams.iter().map(|d| d.len()).sum();
+                if !room.send(encoded.keyframe, bytes, conn.datagram_send_buffer_space()) {
+                    want_keyframe.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                ids.fetch_add(1, Ordering::Relaxed);
+                for datagram in datagrams {
                     match conn.send_datagram(datagram.into()) {
                         Ok(()) => {}
                         Err(quinn::SendDatagramError::ConnectionLost(_)) => return Ok(()),
@@ -180,6 +191,30 @@ pub fn spawn(
             }
         }
     })
+}
+
+/// Decides which frames to send when the network is slower than the video.
+///
+/// Datagrams wait in a send buffer until the network takes them. Queued
+/// frames are late frames, so when a frame does not fit in what is left,
+/// it is skipped. Every frame after it until a keyframe depends on it, so
+/// those are skipped too, and the caller asks for a keyframe. Keyframes are
+/// always sent: the stream restarts from them.
+#[derive(Debug, Default)]
+struct Room {
+    skipping: bool,
+}
+
+impl Room {
+    /// Whether to send a frame of `bytes` when the buffer has `room` left.
+    fn send(&mut self, keyframe: bool, bytes: usize, room: usize) -> bool {
+        if keyframe {
+            self.skipping = false;
+        } else if self.skipping || bytes > room {
+            self.skipping = true;
+        }
+        !self.skipping
+    }
 }
 
 /// How often the log gets a line about the video.
@@ -241,5 +276,20 @@ impl Stats {
             }
             self.logged = (now, self.totals);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_that_does_not_fit_is_skipped_until_a_keyframe() {
+        let mut room = Room::default();
+        assert!(room.send(false, 100, 1000));
+        assert!(!room.send(false, 2000, 1000), "too big for the room left");
+        assert!(!room.send(false, 100, 1000), "depends on the skipped frame");
+        assert!(room.send(true, 5000, 1000), "keyframes always go");
+        assert!(room.send(false, 100, 1000));
     }
 }

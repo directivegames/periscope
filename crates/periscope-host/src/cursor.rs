@@ -71,6 +71,23 @@ struct Pointer {
     showing: bool,
 }
 
+/// Splits a black-and-white pointer's mask, the AND mask above the XOR
+/// mask, into the two and the pointer's height. `None` for a shape that is
+/// too big or whose mask is short.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn split_masks(
+    pixels: &[bool],
+    width: usize,
+    mask_height: usize,
+) -> Option<(&[bool], &[bool], usize)> {
+    let height = mask_height / 2;
+    if !periscope_core::cursor::fits(width, height) || pixels.len() < 2 * width * height {
+        return None;
+    }
+    let (and, xor) = pixels.split_at(width * height);
+    Some((and, &xor[..width * height], height))
+}
+
 #[cfg(windows)]
 mod os {
     use periscope_core::cursor;
@@ -119,26 +136,20 @@ mod os {
     fn read_icon(icon: &ICONINFO) -> Option<CursorImage> {
         let (mask, width, mask_height) = bits(icon.hbmMask)?;
         let set = |pixel: &[u8; 4]| pixel[0] != 0;
+        let pixels: Vec<bool> = mask.as_chunks::<4>().0.iter().map(set).collect();
         let (rgba, height) = if icon.hbmColor.is_invalid() {
             // Black and white: the AND mask on top of the XOR mask.
-            let height = mask_height / 2;
-            let pixels: Vec<bool> = mask.as_chunks::<4>().0.iter().map(set).collect();
-            let (and, xor) = pixels.split_at(width * height);
-            (
-                cursor::from_masks(and, &xor[..width * height], width, height),
-                height,
-            )
+            let (and, xor, height) = super::split_masks(&pixels, width, mask_height)?;
+            (cursor::from_masks(and, xor, width, height), height)
         } else {
             let (color, color_width, height) = bits(icon.hbmColor)?;
-            if color_width != width {
+            // The mask must cover every colour pixel.
+            if color_width != width || !cursor::fits(width, height) || pixels.len() < width * height
+            {
                 return None;
             }
-            let clear: Vec<bool> = mask.as_chunks::<4>().0.iter().map(set).collect();
-            (cursor::from_bgra(&color, &clear), height)
+            (cursor::from_bgra(&color, &pixels), height)
         };
-        if !cursor::fits(width, height) {
-            return None;
-        }
         Some(CursorImage {
             width: width as u16,
             height: height as u16,
@@ -207,5 +218,21 @@ mod os {
 
     pub fn shape(_handle: isize) -> Option<CursorImage> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_malformed_black_and_white_pointer_is_skipped() {
+        let pixels = vec![false; 4 * 6];
+        let (and, xor, height) = split_masks(&pixels, 4, 6).unwrap();
+        assert_eq!((and.len(), xor.len(), height), (12, 12, 3));
+        // A mask too short for its size, one too small, one too big.
+        assert!(split_masks(&pixels[..20], 4, 6).is_none());
+        assert!(split_masks(&pixels, 4, 1).is_none());
+        assert!(split_masks(&vec![false; 1000 * 2], 1000, 2).is_none());
     }
 }

@@ -16,8 +16,8 @@ pub fn prepare_helper(_dir: &Path) -> anyhow::Result<bool> {
     bail!("--service-helper is only for the service, on Windows and macOS")
 }
 
-pub fn clipboard_folder() -> PathBuf {
-    std::env::temp_dir().join("periscope-clipboard")
+pub fn clipboard_folder() -> anyhow::Result<PathBuf> {
+    super::user_clipboard_folder()
 }
 
 pub fn request_ctrl_alt_del(_service_helper: bool) -> anyhow::Result<()> {

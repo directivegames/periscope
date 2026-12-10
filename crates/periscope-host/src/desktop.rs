@@ -32,8 +32,30 @@ mod os {
 
     thread_local! {
         /// The desktop this thread opened and moved to, closed when it moves
-        /// again. A thread's first desktop is not ours to close.
-        static OPENED: Cell<Option<HDESK>> = const { Cell::new(None) };
+        /// again or the thread ends.
+        static OPENED: Opened = const { Opened { first: Cell::new(None), opened: Cell::new(None) } };
+    }
+
+    /// A thread's desktops. Its first desktop is not ours to close.
+    struct Opened {
+        first: Cell<Option<HDESK>>,
+        opened: Cell<Option<HDESK>>,
+    }
+
+    impl Drop for Opened {
+        fn drop(&mut self) {
+            let Some(opened) = self.opened.take() else {
+                return;
+            };
+            unsafe {
+                // A desktop a thread is on cannot be closed, so go back to
+                // the first one. If that fails, the handle stays open.
+                if let Some(first) = self.first.get() {
+                    let _ = SetThreadDesktop(first);
+                }
+                let _ = CloseDesktop(opened);
+            }
+        }
     }
 
     pub fn follow_input() -> bool {
@@ -55,9 +77,14 @@ mod os {
                 let _ = CloseDesktop(input);
                 return false;
             }
-            if let Some(old) = OPENED.replace(Some(input)) {
-                let _ = CloseDesktop(old);
-            }
+            OPENED.with(|opened| {
+                if opened.first.get().is_none() && opened.opened.get().is_none() {
+                    opened.first.set(current);
+                }
+                if let Some(old) = opened.opened.replace(Some(input)) {
+                    let _ = CloseDesktop(old);
+                }
+            });
             println!(
                 "Following input to the {} desktop",
                 wanted.unwrap_or_default()

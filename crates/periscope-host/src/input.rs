@@ -13,6 +13,9 @@
 //! macOS tells a process about the permission only when it starts, so a
 //! host that found none says so in [`lacks_permission`], and the service's
 //! host starts again after the session to see a new one.
+//!
+//! The thread notes which keys and buttons are down, and lets them all go
+//! when the session ends, so a viewer that goes mid-press leaves none stuck.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,8 +80,10 @@ fn run(rx: mpsc::Receiver<InputEvent>, screen: &Mutex<Rect>, asked: &Path) -> an
     let mut enigo = start(asked)?;
     let mut scroll = (0.0f32, 0.0f32);
     let mut checked = std::time::Instant::now();
+    let mut held = Held::default();
 
     for event in rx {
+        held.note(&event);
         // Input goes to the desktop that has input: follow it there.
         if checked.elapsed() >= std::time::Duration::from_millis(100) {
             checked = std::time::Instant::now();
@@ -89,14 +94,9 @@ fn run(rx: mpsc::Receiver<InputEvent>, screen: &Mutex<Rect>, asked: &Path) -> an
                 let (x, y) = screen.lock().unwrap().point(x, y);
                 move_mouse(&mut enigo, x, y)
             }
-            InputEvent::MouseButton { button, pressed } => enigo.button(
-                match button {
-                    MouseButton::Left => Button::Left,
-                    MouseButton::Right => Button::Right,
-                    MouseButton::Middle => Button::Middle,
-                },
-                direction(pressed),
-            ),
+            InputEvent::MouseButton { button, pressed } => {
+                enigo.button(enigo_button(button), direction(pressed))
+            }
             InputEvent::Scroll { dx, dy } => {
                 // Trackpads send fractions of a line; keep the rest for next time.
                 scroll.0 += dx;
@@ -123,7 +123,63 @@ fn run(rx: mpsc::Receiver<InputEvent>, screen: &Mutex<Rect>, asked: &Path) -> an
             eprintln!("could not apply {event:?}: {err}");
         }
     }
+    // The viewer is gone or the session ended.
+    let (keys, buttons) = held.take();
+    for usage in keys {
+        if let Some(key) = keys::lookup(usage) {
+            let _ = press_key(&mut enigo, key, Direction::Release);
+        }
+    }
+    for button in buttons {
+        let _ = enigo.button(enigo_button(button), Direction::Release);
+    }
     Ok(())
+}
+
+/// The keys and mouse buttons the viewer holds down.
+#[derive(Debug, Default)]
+struct Held {
+    keys: Vec<u16>,
+    buttons: Vec<MouseButton>,
+}
+
+impl Held {
+    fn note(&mut self, event: &InputEvent) {
+        match *event {
+            InputEvent::Key { usage, pressed } => update(&mut self.keys, usage, pressed),
+            InputEvent::MouseButton { button, pressed } => {
+                update(&mut self.buttons, button, pressed)
+            }
+            InputEvent::MouseMove { .. } | InputEvent::Scroll { .. } => {}
+        }
+    }
+
+    /// What is still down, to let go of.
+    fn take(&mut self) -> (Vec<u16>, Vec<MouseButton>) {
+        (
+            std::mem::take(&mut self.keys),
+            std::mem::take(&mut self.buttons),
+        )
+    }
+}
+
+fn update<T: PartialEq>(held: &mut Vec<T>, item: T, pressed: bool) {
+    let at = held.iter().position(|h| *h == item);
+    match (at, pressed) {
+        (None, true) => held.push(item),
+        (Some(at), false) => {
+            held.swap_remove(at);
+        }
+        _ => {}
+    }
+}
+
+fn enigo_button(button: MouseButton) -> Button {
+    match button {
+        MouseButton::Left => Button::Left,
+        MouseButton::Right => Button::Right,
+        MouseButton::Middle => Button::Middle,
+    }
 }
 
 fn direction(pressed: bool) -> Direction {
@@ -205,5 +261,38 @@ fn press_key(
     match key.mac_keycode {
         Some(code) => enigo.raw(code, direction),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(usage: u16, pressed: bool) -> InputEvent {
+        InputEvent::Key { usage, pressed }
+    }
+
+    #[test]
+    fn keys_and_buttons_still_down_are_let_go() {
+        let mut held = Held::default();
+        held.note(&key(4, true));
+        held.note(&key(5, true));
+        held.note(&key(4, false));
+        held.note(&InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        held.note(&InputEvent::MouseMove { x: 0.5, y: 0.5 });
+        assert_eq!(held.take(), (vec![5], vec![MouseButton::Left]));
+        assert_eq!(held.take(), (vec![], vec![]), "each is let go once");
+    }
+
+    #[test]
+    fn a_key_repeat_is_held_once() {
+        let mut held = Held::default();
+        held.note(&key(4, true));
+        held.note(&key(4, true));
+        held.note(&key(4, false));
+        assert_eq!(held.take(), (vec![], vec![]));
     }
 }

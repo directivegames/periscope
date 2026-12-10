@@ -53,7 +53,8 @@ impl Source for SoftwareSource {
 
     fn next(&mut self, want_keyframe: &AtomicBool, wait: Duration) -> anyhow::Result<Vec<Encoded>> {
         let fresh = self.grabber.next(wait, &mut self.last)?;
-        let force_keyframe = want_keyframe.swap(false, Ordering::Relaxed);
+        // Cleared only once a keyframe is made: there may be no image yet.
+        let force_keyframe = want_keyframe.load(Ordering::Relaxed);
         if !fresh && !force_keyframe {
             return Ok(Vec::new());
         }
@@ -85,6 +86,9 @@ impl Source for SoftwareSource {
         let (data, keyframe) = encoder.encode(pixels, width, force_keyframe)?;
         if data.is_empty() {
             return Ok(Vec::new());
+        }
+        if keyframe {
+            want_keyframe.store(false, Ordering::Relaxed);
         }
         Ok(vec![Encoded {
             data,

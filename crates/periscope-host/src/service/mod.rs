@@ -12,6 +12,8 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -35,4 +37,60 @@ pub const RESTART: i32 = 75;
 /// Where the service's host writes its pairing code, for `service code`.
 pub fn code_file(dir: &Path) -> PathBuf {
     dir.join("pairing-code.txt")
+}
+
+/// Where a host that runs as the person at the screen keeps copies of files
+/// from the viewer: in their own temp folder, apart from the viewer's.
+pub fn user_clipboard_folder() -> anyhow::Result<PathBuf> {
+    let dir = std::env::temp_dir().join("periscope-host-clipboard");
+    prepare_user_folder(&dir)?;
+    Ok(dir)
+}
+
+/// Makes `dir` if it is missing. A link there is removed first, so files
+/// are not written where it points.
+fn prepare_user_folder(dir: &Path) -> anyhow::Result<()> {
+    if std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        // This removes the link, not what it points to.
+        std::fs::remove_dir(dir)
+            .or_else(|_| std::fs::remove_file(dir))
+            .with_context(|| format!("could not remove the link at {}", dir.display()))?;
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("could not make {}", dir.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_user_folder_is_made() {
+        let dir = std::env::temp_dir()
+            .join(format!("periscope-test-{}", std::process::id()))
+            .join("clipboard");
+        prepare_user_folder(&dir).unwrap();
+        assert!(dir.is_dir());
+        // A second time finds it there.
+        prepare_user_folder(&dir).unwrap();
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_user_folder_is_replaced() {
+        let base = std::env::temp_dir().join(format!("periscope-link-test-{}", std::process::id()));
+        let target = base.join("target");
+        let dir = base.join("clipboard");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &dir).unwrap();
+        prepare_user_folder(&dir).unwrap();
+        assert!(
+            !std::fs::symlink_metadata(&dir)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(target.is_dir(), "what the link pointed to stays");
+        std::fs::remove_dir_all(base).unwrap();
+    }
 }
