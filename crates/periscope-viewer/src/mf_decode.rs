@@ -22,14 +22,14 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_MSH264DecoderMFT, IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFTransform,
+    CLSID_MSH264DecoderMFT, IMF2DBuffer2, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFTransform,
     MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
     MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
-    MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFStartup,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFVideoArea, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_VERSION, MF2DBuffer_LockFlags_Read,
+    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Video, MFSTARTUP_NOSOCKET, MFStartup, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -45,9 +45,10 @@ pub struct MfDecoder {
     adapter: String,
     /// A CPU-readable copy of the decoder's texture.
     staging: Option<(ID3D11Texture2D, u32, u32)>,
-    /// The decoded size (rounded up to whole macroblocks) and the part of
-    /// it that is the picture.
+    /// The decoded size (rounded up to whole macroblocks), and the part of
+    /// it that is the picture: where it starts and its size.
     coded: (u32, u32),
+    offset: (u32, u32),
     picture: (u32, u32),
     started: Instant,
     _manager: IMFDXGIDeviceManager,
@@ -96,6 +97,7 @@ impl MfDecoder {
             adapter,
             staging: None,
             coded: (0, 0),
+            offset: (0, 0),
             picture: (0, 0),
             started: Instant::now(),
             _manager: manager,
@@ -130,8 +132,12 @@ impl MfDecoder {
                 continue;
             }
             unsafe { self.transform.SetOutputType(0, &output, 0)? };
-            let size = unsafe { output.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(0);
+            let size = unsafe { output.GetUINT64(&MF_MT_FRAME_SIZE) }
+                .context("the H.264 decoder did not say the picture size")?;
             self.coded = ((size >> 32) as u32, size as u32);
+            if self.coded.0 == 0 || self.coded.1 == 0 {
+                bail!("the H.264 decoder gave an empty picture size");
+            }
             let mut area = MFVideoArea::default();
             let aperture = unsafe {
                 output.GetBlob(
@@ -143,10 +149,10 @@ impl MfDecoder {
                     None,
                 )
             };
-            self.picture = if aperture.is_ok() && area.Area.cx > 0 && area.Area.cy > 0 {
-                (area.Area.cx as u32, area.Area.cy as u32)
+            (self.offset, self.picture) = if aperture.is_ok() {
+                aperture_within(&area, self.coded)
             } else {
-                self.coded
+                ((0, 0), self.coded)
             };
             return Ok(());
         }
@@ -179,7 +185,14 @@ impl MfDecoder {
         let buffer = unsafe { sample.GetBufferByIndex(0)? };
         let frame = match buffer.cast::<IMFDXGIBuffer>() {
             Ok(dxgi) => self.read_texture(&dxgi)?,
-            Err(_) => read_memory(&buffer.cast()?, self.coded, self.picture)?,
+            Err(_) => read_memory(
+                &buffer
+                    .cast()
+                    .context("the decoder's picture is in a buffer of an unknown kind")?,
+                self.coded,
+                self.offset,
+                self.picture,
+            )?,
         };
         Ok(Output::Frame(frame))
     }
@@ -231,10 +244,19 @@ impl MfDecoder {
             ));
         }
         let (staging, _, height) = self.staging.as_ref().expect("made above");
-        let (width, picture_height) = (
-            self.picture.0.min(desc.Width),
-            self.picture.1.min(desc.Height),
+        // An odd offset would split a chroma sample.
+        let (x, y) = (
+            (self.offset.0 & !1).min(desc.Width),
+            (self.offset.1 & !1).min(desc.Height),
         );
+        let (width, picture_height) = (
+            // Even, so the last chroma sample stays inside the row.
+            self.picture.0.min((desc.Width - x) & !1),
+            self.picture.1.min(desc.Height - y),
+        );
+        if width == 0 || picture_height == 0 {
+            bail!("the decoded picture is empty");
+        }
         unsafe {
             self.context
                 .CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, index, None);
@@ -245,9 +267,18 @@ impl MfDecoder {
             let pitch = mapped.RowPitch as usize;
             let base = mapped.pData as *const u8;
             let rows = *height as usize;
-            let y = std::slice::from_raw_parts(base, pitch * rows);
-            let uv = std::slice::from_raw_parts(base.add(pitch * rows), pitch * rows.div_ceil(2));
-            let frame = Nv12::from_planes(width, picture_height, y, pitch, uv, pitch);
+            let luma = std::slice::from_raw_parts(base, pitch * rows);
+            let chroma =
+                std::slice::from_raw_parts(base.add(pitch * rows), pitch * rows.div_ceil(2));
+            let (x, y) = (x as usize, y as usize);
+            let frame = Nv12::from_planes(
+                width,
+                picture_height,
+                &luma[y * pitch + x..],
+                pitch,
+                &chroma[y / 2 * pitch + x..],
+                pitch,
+            );
             self.context.Unmap(staging, 0);
             Ok(frame)
         }
@@ -309,27 +340,98 @@ impl MfDecoder {
     }
 }
 
+/// The part of a `coded` picture that `area` says is shown: where it starts
+/// and its size. An empty or outlying area means the whole picture.
+fn aperture_within(area: &MFVideoArea, coded: (u32, u32)) -> ((u32, u32), (u32, u32)) {
+    let (x, y) = (area.OffsetX.value, area.OffsetY.value);
+    let (w, h) = (area.Area.cx, area.Area.cy);
+    let fits = x >= 0
+        && y >= 0
+        && w > 0
+        && h > 0
+        && (x as i64 + w as i64) <= coded.0 as i64
+        && (y as i64 + h as i64) <= coded.1 as i64;
+    if fits {
+        ((x as u32, y as u32), (w as u32, h as u32))
+    } else {
+        ((0, 0), coded)
+    }
+}
+
 /// Reads a picture that is in memory rather than a texture, in case the
 /// decoder decodes on the CPU after all.
 fn read_memory(
-    buffer: &IMF2DBuffer,
+    buffer: &IMF2DBuffer2,
     coded: (u32, u32),
+    offset: (u32, u32),
     picture: (u32, u32),
 ) -> anyhow::Result<Nv12> {
+    let mut scanline = std::ptr::null_mut();
+    let mut pitch = 0i32;
+    let mut start = std::ptr::null_mut();
+    let mut len = 0u32;
     unsafe {
-        let mut scanline = std::ptr::null_mut();
-        let mut pitch = 0i32;
-        buffer.Lock2D(&mut scanline, &mut pitch)?;
-        let pitch = pitch.unsigned_abs() as usize;
+        buffer
+            .Lock2DSize(
+                MF2DBuffer_LockFlags_Read,
+                &mut scanline,
+                &mut pitch,
+                &mut start,
+                &mut len,
+            )
+            .context("could not read the decoded picture")?;
+    }
+    let read = || -> anyhow::Result<Nv12> {
         let rows = coded.1.max(picture.1) as usize;
-        let y = std::slice::from_raw_parts(scanline as *const u8, pitch * rows);
-        let uv = std::slice::from_raw_parts(
-            (scanline as *const u8).add(pitch * rows),
-            pitch * rows.div_ceil(2),
+        let skip = (scanline as usize).checked_sub(start as usize);
+        let pitch = nv12_layout(pitch, rows, skip, len as usize)?;
+        let (x, y) = ((offset.0 & !1) as usize, (offset.1 & !1) as usize);
+        let (width, height) = (
+            // Even, so the last chroma sample stays inside the row.
+            picture.0.min((pitch.saturating_sub(x) & !1) as u32),
+            picture.1.min(rows.saturating_sub(y) as u32),
         );
-        let frame = Nv12::from_planes(picture.0, picture.1, y, pitch, uv, pitch);
-        buffer.Unlock2D()?;
-        Ok(frame)
+        anyhow::ensure!(width > 0 && height > 0, "the decoded picture is empty");
+        // SAFETY: `nv12_layout` checked that both planes lie inside the
+        // locked buffer.
+        let (luma, chroma) = unsafe {
+            let base = scanline as *const u8;
+            (
+                std::slice::from_raw_parts(base, pitch * rows),
+                std::slice::from_raw_parts(base.add(pitch * rows), pitch * rows.div_ceil(2)),
+            )
+        };
+        Ok(Nv12::from_planes(
+            width,
+            height,
+            &luma[y * pitch + x..],
+            pitch,
+            &chroma[y / 2 * pitch + x..],
+            pitch,
+        ))
+    };
+    let frame = read();
+    unsafe { buffer.Unlock2D()? };
+    frame
+}
+
+/// Checks that an NV12 picture of `rows` rows at `pitch` bytes a row, which
+/// starts `skip` bytes into a buffer of `len` bytes, lies inside it.
+/// Returns the pitch.
+fn nv12_layout(pitch: i32, rows: usize, skip: Option<usize>, len: usize) -> anyhow::Result<usize> {
+    anyhow::ensure!(
+        pitch > 0,
+        "the decoded picture is upside down (pitch {pitch})"
+    );
+    let pitch = pitch as usize;
+    let needed = pitch
+        .checked_mul(rows + rows.div_ceil(2))
+        .and_then(|size| size.checked_add(skip?));
+    match needed {
+        Some(needed) if needed <= len => Ok(pitch),
+        _ => bail!(
+            "the decoded picture does not fit its buffer ({rows} rows of {pitch} bytes in {len} bytes)"
+        ),
     }
 }
 
@@ -364,4 +466,66 @@ fn adapter_name(device: &ID3D11Device) -> anyhow::Result<String> {
     Ok(String::from_utf16_lossy(&desc.Description)
         .trim_end_matches('\0')
         .to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Media::MediaFoundation::MFOffset;
+
+    fn area(x: i16, y: i16, w: i32, h: i32) -> MFVideoArea {
+        MFVideoArea {
+            OffsetX: MFOffset { fract: 0, value: x },
+            OffsetY: MFOffset { fract: 0, value: y },
+            Area: SIZE { cx: w, cy: h },
+        }
+    }
+
+    #[test]
+    fn a_picture_that_fits_its_buffer_is_read() {
+        // 1088 rows of luma and 544 of chroma, 2048 bytes each.
+        assert_eq!(nv12_layout(2048, 1088, Some(0), 2048 * 1632).unwrap(), 2048);
+        assert!(nv12_layout(2048, 1088, Some(16), 2048 * 1632 + 16).is_ok());
+    }
+
+    #[test]
+    fn a_buffer_shorter_than_the_picture_is_an_error() {
+        assert!(nv12_layout(2048, 1088, Some(0), 2048 * 1632 - 1).is_err());
+        assert!(nv12_layout(2048, 1088, Some(16), 2048 * 1632).is_err());
+        // The first row before the buffer's start.
+        assert!(nv12_layout(2048, 1088, None, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn an_upside_down_picture_is_an_error() {
+        assert!(nv12_layout(-2048, 1088, Some(0), usize::MAX).is_err());
+        assert!(nv12_layout(0, 1088, Some(0), usize::MAX).is_err());
+    }
+
+    #[test]
+    fn the_aperture_picks_the_part_shown() {
+        assert_eq!(
+            aperture_within(&area(0, 0, 1920, 1080), (1920, 1088)),
+            ((0, 0), (1920, 1080))
+        );
+        assert_eq!(
+            aperture_within(&area(8, 4, 1904, 1080), (1920, 1088)),
+            ((8, 4), (1904, 1080))
+        );
+    }
+
+    #[test]
+    fn an_aperture_outside_the_picture_is_ignored() {
+        let whole = ((0, 0), (1920, 1088));
+        assert_eq!(aperture_within(&area(0, 0, 0, 0), (1920, 1088)), whole);
+        assert_eq!(
+            aperture_within(&area(-2, 0, 1920, 1080), (1920, 1088)),
+            whole
+        );
+        assert_eq!(
+            aperture_within(&area(8, 0, 1920, 1080), (1920, 1088)),
+            whole
+        );
+    }
 }

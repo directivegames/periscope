@@ -11,6 +11,23 @@
 // one it was started from.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+/// Prints a line on standard output and ignores errors. A session from the
+/// list writes to a pipe, and the list may have closed: the session goes on.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
+/// Prints a line on standard error and ignores errors, as [`say`] does.
+macro_rules! warn {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod decode;
 mod demo;
 mod discover;
@@ -32,7 +49,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use periscope_core::DEFAULT_PORT;
 use periscope_core::hosts::{Recent, RecentHosts};
-use periscope_core::identity::{self, Identity};
+use periscope_core::identity::{self, Fingerprint, Identity};
 use periscope_core::trust::TrustStore;
 
 struct Options {
@@ -51,6 +68,9 @@ struct Options {
     /// The host's name, for the window title and the paired list, when
     /// `host` is only its address.
     name: Option<String>,
+    /// The host's certificate fingerprint, when the caller knows which
+    /// host it means. Another host at that address is refused.
+    fingerprint: Option<Fingerprint>,
 }
 
 /// The error of a session from the list whose pairing the user cancelled.
@@ -82,6 +102,7 @@ fn parse_args() -> anyhow::Result<Options> {
         forget_hosts: false,
         from_list: false,
         name: None,
+        fingerprint: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -107,6 +128,15 @@ fn parse_args() -> anyhow::Result<Options> {
             // no other.
             "--find" => {}
             "--name" => options.name = Some(args.next().context("--name needs a name")?),
+            "--fingerprint" => {
+                let hex = args
+                    .next()
+                    .context("--fingerprint needs the host's fingerprint")?;
+                options.fingerprint = Some(
+                    Fingerprint::from_hex(&hex)
+                        .with_context(|| format!("bad fingerprint {hex}"))?,
+                );
+            }
             "--software" => options.start.software = true,
             "--no-clipboard" => options.start.clipboard = false,
             "--ctrl-alt-del" => options.start.ctrl_alt_del = true,
@@ -120,7 +150,7 @@ fn parse_args() -> anyhow::Result<Options> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: periscope [HOST[:PORT]] [--code CODE] [--screen N] [--snapshot FILE.png [--every SECONDS]] [--software] [--no-clipboard] [--ctrl-alt-del] [--forget-hosts]"
+                    "Usage: periscope [HOST[:PORT]] [--code CODE] [--fingerprint HEX] [--screen N] [--snapshot FILE.png [--every SECONDS]] [--software] [--no-clipboard] [--ctrl-alt-del] [--forget-hosts]"
                 );
                 println!("       periscope --update | --version");
                 println!("       periscope --find");
@@ -130,6 +160,9 @@ fn parse_args() -> anyhow::Result<Options> {
                     "--find          without a window, connect to a host on the LAN, paired ones first"
                 );
                 println!("--code          the pairing code the host shows; asked for when needed");
+                println!(
+                    "--fingerprint   the host's fingerprint, 64 hex digits; refuse any other host"
+                );
                 println!("--snapshot      save the first frame to a file and quit, with no window");
                 println!("--every         with --snapshot, save FILE-1.png, FILE-2.png and so on");
                 println!("                this often, until the host goes away");
@@ -169,7 +202,7 @@ fn main() {
         _ => run(),
     };
     if let Err(err) = result {
-        eprintln!("periscope: {err:#}");
+        warn!("periscope: {err:#}");
         let code = if err.is::<Cancelled>() {
             hosts_window::CANCELLED
         } else {
@@ -236,18 +269,24 @@ fn run() -> anyhow::Result<()> {
             options.name.clone().unwrap_or_else(|| host.clone()),
         ),
         None => {
-            println!("Looking for hosts on the LAN...");
+            say!("Looking for hosts on the LAN...");
             let host = discover::find_host(Duration::from_secs(3), &hosts)?;
-            println!("Found {} at {}", host.name, host.addr);
             (host.addr, host.name)
         }
     };
+    // The name may come from the network, and the list reads this
+    // program's output line by line.
+    let name = printable(&name);
+    if options.host.is_none() {
+        say!("Found {name} at {addr}");
+    }
 
     let this_machine = hostname();
     let trust = net::Trust {
         identity: &identity,
         hosts: &mut hosts,
         name: &this_machine,
+        expected: options.fingerprint,
     };
     let code = options.code;
     let from_list = options.from_list;
@@ -257,8 +296,8 @@ fn run() -> anyhow::Result<()> {
         None => prompt("Pairing code shown by the host: "),
     }))?;
     // The host list waits for this line.
-    println!("{}{name}", hosts_window::CONNECTED);
-    println!(
+    say!("{}{name}", hosts_window::CONNECTED);
+    say!(
         "{name} has Periscope {} on {}.",
         session.host_version,
         periscope_core::hosts::os_label(&session.host_os)
@@ -267,11 +306,11 @@ fn run() -> anyhow::Result<()> {
         periscope_core::keys::this_os(),
         &session.host_os,
     ) {
-        println!("Control and Command are swapped, so shortcuts such as copy stay the same.");
+        say!("Control and Command are swapped, so shortcuts such as copy stay the same.");
     }
     remember(&dir, addr, &session);
     for (i, screen) in session.screens.iter().enumerate() {
-        println!(
+        say!(
             "  screen {}: {}x{}{}",
             i + 1,
             screen.width,
@@ -416,7 +455,7 @@ fn wait_for_picture(
     image
         .save(path)
         .with_context(|| format!("could not save {}", path.display()))?;
-    println!(
+    say!(
         "Saved a {}x{} frame to {}{pointer}",
         frame.width,
         frame.height,
@@ -442,7 +481,7 @@ fn remember(dir: &Path, addr: SocketAddr, session: &net::Session) {
         RecentHosts::load(&dir.join("recent-hosts.txt")).and_then(|mut hosts| hosts.record(recent));
     if let Err(err) = result {
         // Only the list's note; the session goes on.
-        println!("could not note the connection: {err:#}");
+        say!("could not note the connection: {err:#}");
     }
 }
 
@@ -460,6 +499,12 @@ fn resolve(host: &str) -> anyhow::Result<SocketAddr> {
         .with_context(|| format!("{host} has no IPv4 address"))
 }
 
+/// `name` without control characters, such as a newline, so it prints on
+/// one line.
+fn printable(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).collect()
+}
+
 fn hostname() -> String {
     std::process::Command::new("hostname")
         .output()
@@ -473,7 +518,7 @@ fn hostname() -> String {
 /// Asks the host list for the pairing code, over this session's output and
 /// input. The connection stays open meanwhile, and the host shows the code.
 fn ask_list_for_code() -> anyhow::Result<String> {
-    println!("{}", hosts_window::ASK_CODE);
+    say!("{}", hosts_window::ASK_CODE);
     std::io::stdout().flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
@@ -490,4 +535,22 @@ fn prompt(question: &str) -> anyhow::Result<String> {
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     Ok(line.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_loses_its_control_characters() {
+        assert_eq!(
+            printable(
+                "Office
+Connected to x
+	"
+            ),
+            "OfficeConnected to x"
+        );
+        assert_eq!(printable("Café 2"), "Café 2");
+    }
 }

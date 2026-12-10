@@ -11,7 +11,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write as _};
+use std::io::{BufRead, BufReader, Write as _};
 use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
 use std::rc::Rc;
@@ -183,11 +183,13 @@ impl ThemeChoice {
 }
 
 /// A host to connect to: its name for the list and the session's title,
-/// and its address.
+/// its address, and for a paired host its fingerprint, so the session
+/// refuses another computer that answers at that address.
 #[derive(Clone)]
 struct Target {
     name: String,
     addr: String,
+    fingerprint: Option<Fingerprint>,
 }
 
 /// A session this window started, by host name.
@@ -263,8 +265,9 @@ struct HostsWindow {
     /// What each connected session last said of its frame rate, bitrate
     /// and round trip, by host name.
     stats: HashMap<String, SharedString>,
-    /// The host whose pairing code the dialog asks for.
-    pairing: Option<String>,
+    /// The hosts whose pairing code a dialog asks for, the newest dialog
+    /// last.
+    pairing: Vec<String>,
     theme: ThemeChoice,
     error: Option<SharedString>,
     news: UnboundedSender<News>,
@@ -280,6 +283,8 @@ struct HostsWindow {
     /// A check or download. Dropping it stops listening for the answer.
     _update_task: Option<Task<()>>,
     host_service: HostService,
+    /// The mDNS search. Dropping it stops it.
+    mdns: Option<discover::Watch>,
     _browse: Option<Task<()>>,
     _local_watch: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
@@ -355,7 +360,7 @@ impl HostsWindow {
             recent,
             sessions: HashMap::new(),
             stats: HashMap::new(),
-            pairing: None,
+            pairing: Vec::new(),
             theme,
             error,
             news,
@@ -372,6 +377,7 @@ impl HostsWindow {
                 _task: None,
                 _timer: None,
             },
+            mdns: None,
             _browse: None,
             _local_watch: None,
             _tasks: tasks,
@@ -595,17 +601,15 @@ impl HostsWindow {
         }));
     }
 
-    /// Starts looking for hosts afresh. The old search's thread stops when
-    /// it next hears from mDNS and finds no one listening.
+    /// Starts looking for hosts afresh, after stopping the old search.
     fn browse(&mut self, cx: &mut Context<Self>) {
+        self.mdns = None;
         self.seen.clear();
         self.wait_for_service(cx);
         let (tx, mut rx) = unbounded::<Change>();
-        let spawned = std::thread::Builder::new()
-            .name("mdns".into())
-            .spawn(move || discover::watch(|change| tx.unbounded_send(change).is_ok()));
-        if let Err(err) = spawned {
-            self.error = Some(format!("Could not look for hosts: {err}").into());
+        match discover::watch(move |change| tx.unbounded_send(change).is_ok()) {
+            Ok(watch) => self.mdns = Some(watch),
+            Err(err) => self.error = Some(format!("Could not look for hosts: {err:#}").into()),
         }
         self._browse = Some(cx.spawn(async move |this, cx| {
             while let Some(change) = rx.next().await {
@@ -661,6 +665,7 @@ impl HostsWindow {
                 Target {
                     name: text.clone(),
                     addr: text,
+                    fingerprint: None,
                 },
                 window,
                 cx,
@@ -717,11 +722,13 @@ impl HostsWindow {
                 self.stats.remove(&target.name);
                 self.reload();
                 // The host gave up waiting for the code, or the session
-                // failed: its dialog is no use any more.
-                if self.pairing.as_ref() == Some(&target.name) {
-                    self.pairing = None;
+                // failed: its dialog is no use any more. Only the newest
+                // dialog can be closed; an older one stays, and does no
+                // harm.
+                if self.pairing.last() == Some(&target.name) {
                     window.close_dialog(cx);
                 }
+                self.pairing_closed(&target.name);
                 match code {
                     Some(0) | Some(CANCELLED) => {}
                     _ => {
@@ -731,6 +738,11 @@ impl HostsWindow {
             }
         }
         cx.notify();
+    }
+
+    /// The pairing dialog for `name` is gone.
+    fn pairing_closed(&mut self, name: &str) {
+        self.pairing.retain(|n| n != name);
     }
 
     /// Asks for the code `target` shows on its screen, and gives it to the
@@ -744,12 +756,19 @@ impl HostsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pairing = Some(target.name.clone());
+        self.pairing_closed(&target.name);
+        self.pairing.push(target.name.clone());
+        let name: SharedString = target.name.clone().into();
+        let closed = {
+            let (this, name) = (cx.entity().downgrade(), name.clone());
+            Rc::new(move |cx: &mut App| {
+                let _ = this.update(cx, |this, _| this.pairing_closed(&name));
+            })
+        };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Six-digit code"));
         let session = Rc::new(RefCell::new(Some(session)));
-        let this = cx.entity().downgrade();
         let submit: Rc<Submit> = {
-            let (input, session) = (input.clone(), session.clone());
+            let (input, session, closed) = (input.clone(), session.clone(), closed.clone());
             Rc::new(move |_window, cx| {
                 let code: String = input
                     .read(cx)
@@ -764,7 +783,7 @@ impl HostsWindow {
                     // A session that is gone reports its own error.
                     let _ = writeln!(stdin, "{code}");
                 }
-                let _ = this.update(cx, |this, _| this.pairing = None);
+                closed(cx);
                 true
             })
         };
@@ -776,9 +795,12 @@ impl HostsWindow {
             }
             let muted = cx.theme().muted_foreground;
             let (on_ok, on_click) = (submit.clone(), submit.clone());
+            let on_close = closed.clone();
             dialog
                 .title(title.clone())
                 .w(px(440.))
+                // Escape or a click beside the dialog.
+                .on_close(move |_, _, cx| on_close(cx))
                 .child(
                     v_flex()
                         .gap_3()
@@ -800,11 +822,12 @@ impl HostsWindow {
                         .justify_end()
                         .gap_2()
                         .child({
-                            let session = session.clone();
+                            let (session, closed) = (session.clone(), closed.clone());
                             Button::new("pair-cancel")
                                 .label("Cancel")
                                 .on_click(move |_, window, cx| {
                                     session.borrow_mut().take();
+                                    closed(cx);
                                     window.close_dialog(cx);
                                 })
                         })
@@ -1429,7 +1452,11 @@ fn start_session(target: &Target, news: UnboundedSender<News>) -> anyhow::Result
     let mut command = Command::new(exe);
     command
         .arg(&target.addr)
-        .args(["--from-list", "--name", &target.name])
+        .args(["--from-list", "--name", &target.name]);
+    if let Some(fingerprint) = target.fingerprint {
+        command.args(["--fingerprint", &fingerprint.to_hex()]);
+    }
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1449,15 +1476,13 @@ fn start_session(target: &Target, news: UnboundedSender<News>) -> anyhow::Result
         .name("session".into())
         .spawn(move || {
             let errors = std::thread::spawn(move || {
-                let mut text = String::new();
-                if let Some(mut stderr) = stderr {
-                    let _ = stderr.read_to_string(&mut text);
-                }
-                text
+                stderr
+                    .map(|stderr| last_line(BufReader::new(stderr)))
+                    .unwrap_or_default()
             });
             let mut forgotten = false;
             if let Some(stdout) = stdout {
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                each_line(BufReader::new(stdout), |line| {
                     if line.starts_with(CONNECTED) {
                         let _ = news.unbounded_send(News::Connected(target.name.clone()));
                     }
@@ -1466,7 +1491,7 @@ fn start_session(target: &Target, news: UnboundedSender<News>) -> anyhow::Result
                             name: target.name.clone(),
                             text: text.to_string(),
                         });
-                        continue;
+                        return;
                     }
                     forgotten |= line.contains("has forgotten this viewer");
                     if line.starts_with(ASK_CODE)
@@ -1478,14 +1503,11 @@ fn start_session(target: &Target, news: UnboundedSender<News>) -> anyhow::Result
                             input,
                         });
                     }
-                }
+                });
             }
             let code = child.wait().ok().and_then(|status| status.code());
-            let text = errors.join().unwrap_or_default();
-            let message = text
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
+            let message = errors
+                .join()
                 .unwrap_or_default()
                 .trim_start_matches("periscope: ")
                 .to_string();
@@ -1496,6 +1518,37 @@ fn start_session(target: &Target, news: UnboundedSender<News>) -> anyhow::Result
             });
         })?;
     Ok(())
+}
+
+/// Calls `line` with each line `reader` gives, without its line break,
+/// until the end. Text that is not UTF-8 is read as well as it can be,
+/// rather than ending the reading and leaving the writer stuck on a full
+/// pipe.
+fn each_line(mut reader: impl BufRead, mut line: impl FnMut(&str)) {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&buf);
+                line(text.trim_end_matches(['\n', '\r']));
+            }
+        }
+    }
+}
+
+/// The last line of `reader` that is not blank, trimmed. Only the list's
+/// error shows a session's errors, so only that line is kept.
+fn last_line(reader: impl BufRead) -> String {
+    let mut last = String::new();
+    each_line(reader, |line| {
+        let line = line.trim();
+        if !line.is_empty() {
+            last = line.to_string();
+        }
+    });
+    last
 }
 
 impl HostsWindow {
@@ -1841,6 +1894,7 @@ impl HostsWindow {
         let target = entry.addr.map(|addr| Target {
             name: entry.name.clone(),
             addr: addr.to_string(),
+            fingerprint: entry.fingerprint,
         });
         let can_connect = entry.status == Status::Online
             && session.is_none()
@@ -1937,6 +1991,8 @@ impl HostsWindow {
         let target = entry.addr.map(|addr| Target {
             name: entry.name.clone(),
             addr: addr.to_string(),
+            // Not paired yet: pairing checks who it is.
+            fingerprint: None,
         });
         let busy = entry.status == Status::InUse;
         let why: Option<SharedString> = if busy {
@@ -2091,8 +2147,28 @@ fn empty_note(text: &'static str, theme: &gpui_kit::component::Theme) -> AnyElem
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's glob brings a `test` attribute of its own.
-    use super::{DARK_THEME, THEMES, ThemeChoice};
+    use super::{DARK_THEME, THEMES, ThemeChoice, each_line, last_line};
     use gpui_kit::component::theme::{ThemeMode, ThemeSet};
+
+    #[test]
+    fn only_the_last_line_of_errors_that_is_not_blank_is_kept() {
+        let text = "Video: OpenH264\nperiscope: the host went away\n\n  \n";
+        assert_eq!(
+            last_line(std::io::Cursor::new(text)),
+            "periscope: the host went away"
+        );
+        assert_eq!(last_line(std::io::Cursor::new("")), "");
+    }
+
+    #[test]
+    fn lines_that_are_not_utf8_are_read_and_reading_goes_on() {
+        let bytes = b"bad \xff byte\r\nConnected to office\nlast".to_vec();
+        let mut lines = Vec::new();
+        each_line(std::io::Cursor::new(bytes), |line| {
+            lines.push(line.to_string())
+        });
+        assert_eq!(lines, ["bad \u{fffd} byte", "Connected to office", "last"]);
+    }
 
     #[test]
     fn the_dark_theme_parses_and_is_dark() {

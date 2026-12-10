@@ -21,7 +21,7 @@ pub fn open(software: bool) -> anyhow::Result<(Box<dyn Decoder>, String)> {
                 let name = decoder.describe();
                 return Ok((Box::new(decoder), name));
             }
-            Err(err) => println!("The GPU cannot decode here, so decoding in software: {err:#}"),
+            Err(err) => say!("The GPU cannot decode here, so decoding in software: {err:#}"),
         }
     }
     #[cfg(not(windows))]

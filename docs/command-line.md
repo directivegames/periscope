@@ -12,6 +12,7 @@ Both programs work from a terminal too. On Windows they are in `C:\Program Files
 Both ask for the pairing code in the terminal when needed.
 
 - `--code CODE`: the pairing code, so it is not asked for.
+- `--fingerprint HEX`: the host's fingerprint, 64 hex digits, as in `trusted-hosts.txt`. Another computer that answers at the address is refused. The list passes it for a paired host.
 - `--screen N`: show the host's screen N first, counting from 1.
 - `--snapshot FILE.png`: save the first frame, with the host's pointer drawn on it, and quit, with no window.
 - `--every SECONDS`: with `--snapshot`, keep the connection open and save `FILE-1.png`, `FILE-2.png` and so on this often, until the host goes away.
@@ -77,4 +78,4 @@ Each computer keeps its certificate and its paired peers in `%APPDATA%\periscope
 
 ## Copied files
 
-Files copied on the other computer arrive in a folder named `periscope-clipboard` in the temp folder, and the clipboard points at them there, ready to paste. On a host that runs as the Windows service, the folder is `%ProgramData%\periscope-clipboard`, so that the person at the screen can paste from it. Each new session empties it, and only the last two copies are kept.
+Files copied on the other computer arrive in a folder named `periscope-clipboard` in the temp folder, and the clipboard points at them there, ready to paste. On a host that runs as the Windows service, the folder is `%ProgramData%\periscope-clipboard`, so that the person at the screen can paste from it. Each new session on a host empties it. On a viewer each session has a folder of its own in it, named after its process number, and a session that starts removes the folders of sessions from more than a day ago. Only the last two copies are kept.

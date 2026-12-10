@@ -8,7 +8,6 @@
 //! The title shows the frame rate, bitrate and round trip. Ctrl+Alt+Shift+S
 //! shows or hides an overlay with more.
 
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
@@ -59,7 +58,8 @@ pub fn run(
         stream,
         window: None,
         gfx: None,
-        pressed: HashSet::new(),
+        pressed: Held::default(),
+        buttons: Held::default(),
         modifiers: ModifiersState::empty(),
         pointer: Pointer::default(),
         stats: None,
@@ -86,8 +86,10 @@ struct App {
     stream: Stream,
     window: Option<Arc<Window>>,
     gfx: Option<Gfx>,
-    /// Keys held down, so they can be let go if the window loses focus.
-    pressed: HashSet<u16>,
+    /// Keys and mouse buttons the host has as held down, so they can be
+    /// let go if the window loses focus or closes.
+    pressed: Held<u16>,
+    buttons: Held<MouseButton>,
     modifiers: ModifiersState,
     pointer: Pointer,
     /// The newest stats, and whether the overlay shows them.
@@ -114,10 +116,17 @@ impl App {
         event_loop.exit();
     }
 
-    fn release_all_keys(&mut self) {
+    /// Lets go of every key and mouse button the host has as held down.
+    fn release_all(&mut self) {
         for usage in self.pressed.drain() {
             self.stream.send_input(InputEvent::Key {
                 usage,
+                pressed: false,
+            });
+        }
+        for button in self.buttons.drain() {
+            self.stream.send_input(InputEvent::MouseButton {
+                button,
                 pressed: false,
             });
         }
@@ -162,7 +171,7 @@ impl App {
             image.hot_y,
         ) {
             Ok(source) => self.pointer.shape = Some(event_loop.create_custom_cursor(source)),
-            Err(err) => eprintln!("could not use the host's pointer shape: {err}"),
+            Err(err) => warn!("could not use the host's pointer shape: {err}"),
         }
         if let Some(gfx) = &mut self.gfx {
             gfx.set_pointer_image(image);
@@ -261,6 +270,8 @@ impl ApplicationHandler<Event> for App {
     /// would think the viewer is still there until the connection times
     /// out.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Keys held for Alt+F4 or Command+Q must not stay down on the host.
+        self.release_all();
         self.runtime.block_on(self.stream.close());
     }
 
@@ -324,7 +335,10 @@ impl ApplicationHandler<Event> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.release_all();
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(gfx) = &mut self.gfx {
                     gfx.resize(size);
@@ -338,7 +352,12 @@ impl ApplicationHandler<Event> for App {
                     if let Some(frame) = frame {
                         gfx.upload(&frame);
                     }
-                    gfx.draw();
+                    // A still host sends no new frame to draw instead.
+                    if gfx.draw() == Drawn::Again
+                        && let Some(window) = &self.window
+                    {
+                        window.request_redraw();
+                    }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -362,10 +381,11 @@ impl ApplicationHandler<Event> for App {
                     winit::event::MouseButton::Middle => MouseButton::Middle,
                     _ => return,
                 };
-                self.stream.send_input(InputEvent::MouseButton {
-                    button,
-                    pressed: state == ElementState::Pressed,
-                });
+                let pressed = state == ElementState::Pressed;
+                if mouse_button(&mut self.buttons, button, pressed, self.pointer.inside) {
+                    self.stream
+                        .send_input(InputEvent::MouseButton { button, pressed });
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (dx, dy) = match delta {
@@ -381,27 +401,91 @@ impl ApplicationHandler<Event> for App {
                     return;
                 };
                 let pressed = event.state == ElementState::Pressed;
+                let usage = keymap::hid_usage(code);
+                // A key the host has as down gets its release, even if the
+                // shortcut's modifiers went down after it.
+                if !pressed
+                    && let Some(usage) = usage
+                    && self.pressed.release(usage)
+                {
+                    self.stream.send_input(InputEvent::Key { usage, pressed });
+                    return;
+                }
                 if self.screen_shortcut(code, pressed, event.repeat)
                     || self.stats_shortcut(code, pressed, event.repeat)
                     || self.ctrl_alt_del_shortcut(code, pressed, event.repeat)
                 {
                     return;
                 }
-                let Some(usage) = keymap::hid_usage(code) else {
+                // A release here was pressed before the window had focus,
+                // or used here.
+                let Some(usage) = usage.filter(|_| pressed) else {
                     return;
                 };
-                if pressed {
-                    self.pressed.insert(usage);
-                } else if !self.pressed.remove(&usage) {
-                    // Pressed before the window had focus, or used here.
-                    return;
-                }
+                self.pressed.press(usage);
                 self.stream.send_input(InputEvent::Key { usage, pressed });
             }
-            WindowEvent::Focused(false) => self.release_all_keys(),
+            WindowEvent::Focused(false) => self.release_all(),
             _ => {}
         }
     }
+}
+
+/// Keys or mouse buttons sent to the host as pressed and not yet released.
+/// There are only ever a few, so a list does.
+struct Held<T> {
+    down: Vec<T>,
+}
+
+impl<T> Default for Held<T> {
+    fn default() -> Self {
+        Self { down: Vec::new() }
+    }
+}
+
+impl<T: PartialEq + Copy> Held<T> {
+    fn press(&mut self, item: T) {
+        if !self.down.contains(&item) {
+            self.down.push(item);
+        }
+    }
+
+    /// Returns whether it was held, so its release goes to the host.
+    fn release(&mut self, item: T) -> bool {
+        let before = self.down.len();
+        self.down.retain(|held| *held != item);
+        self.down.len() != before
+    }
+
+    fn drain(&mut self) -> Vec<T> {
+        std::mem::take(&mut self.down)
+    }
+}
+
+/// Whether to send a mouse button event to the host. A press outside the
+/// picture, on the black bars, stays here. A release goes to the host if it
+/// had the press, wherever the pointer is by then.
+fn mouse_button(
+    held: &mut Held<MouseButton>,
+    button: MouseButton,
+    pressed: bool,
+    inside: bool,
+) -> bool {
+    if !pressed {
+        return held.release(button);
+    }
+    if inside {
+        held.press(button);
+    }
+    inside
+}
+
+/// Whether a frame was drawn, or should be drawn again.
+#[derive(Debug, PartialEq, Eq)]
+enum Drawn {
+    Done,
+    /// The surface was set up again: ask for another redraw.
+    Again,
 }
 
 /// The wgpu state: the host's screen as two NV12 planes, turned into colour
@@ -426,6 +510,10 @@ struct Gfx {
     overlay_rect: wgpu::Buffer,
     overlay: Option<OverlayImage>,
     overlay_margin: f32,
+    /// The widest or tallest texture the device takes.
+    max_texture: u32,
+    /// The surface was just set up again after it was lost or out of date.
+    reconfigured: bool,
 }
 
 struct OverlayImage {
@@ -523,10 +611,16 @@ impl Gfx {
             })
             .await
             .context("no graphics adapter can draw to this window")?;
+        // The adapter's own limits, not the defaults: a 5K screen is wider
+        // than the default 8192 pixels allow for a texture.
         let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor::default())
+            .request_device(&wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            })
             .await
             .context("could not open the graphics device")?;
+        let max_texture = device.limits().max_texture_dimension_2d;
 
         let caps = surface.get_capabilities(&adapter);
         // The shader gives sRGB-encoded colour, as video carries it, so the
@@ -645,12 +739,20 @@ impl Gfx {
             overlay_rect,
             overlay: None,
             overlay_margin: 0.0,
+            max_texture,
+            reconfigured: false,
         })
+    }
+
+    /// Whether the device can hold a texture of this size. wgpu panics on
+    /// one that is empty or too big.
+    fn fits(&self, width: u32, height: u32) -> bool {
+        width > 0 && height > 0 && width <= self.max_texture && height <= self.max_texture
     }
 
     /// Uses `image` for the host's pointer from now on.
     fn set_pointer_image(&mut self, image: &CursorImage) {
-        if image.width == 0 || image.height == 0 {
+        if !self.fits(image.width as u32, image.height as u32) {
             self.pointer = None;
             return;
         }
@@ -668,6 +770,7 @@ impl Gfx {
     /// Shows `image` as the overlay, `margin` pixels in from the top right,
     /// or takes the overlay away.
     fn set_overlay(&mut self, image: Option<&overlay::Image>, margin: f32) {
+        let image = image.filter(|image| self.fits(image.width, image.height));
         self.overlay = image.map(|image| OverlayImage {
             bind_group: self.image(
                 "overlay",
@@ -746,6 +849,13 @@ impl Gfx {
     }
 
     fn upload(&mut self, frame: &Frame) {
+        if !self.fits(frame.width, frame.height) {
+            warn!(
+                "cannot show a {}x{} frame: this GPU takes at most {} pixels a side",
+                frame.width, frame.height, self.max_texture
+            );
+            return;
+        }
         let (cw, ch) = Frame::chroma_size(frame.width, frame.height);
         if self
             .screen
@@ -883,16 +993,20 @@ impl Gfx {
         (sw > 0 && sh > 0).then_some(([sx, sy, sw, sh], quad))
     }
 
-    fn draw(&mut self) {
+    fn draw(&mut self) -> Drawn {
         let output = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
-                return;
+                // Once: a minimized window stays out of date, and asking
+                // again would spin.
+                let again = !std::mem::replace(&mut self.reconfigured, true);
+                return if again { Drawn::Again } else { Drawn::Done };
             }
-            _ => return,
+            _ => return Drawn::Done,
         };
+        self.reconfigured = false;
         let view = output.texture.create_view(&Default::default());
         let pointer = self.pointer_quad();
         if let Some((_, quad)) = &pointer {
@@ -945,6 +1059,7 @@ impl Gfx {
         }
         self.queue.submit([encoder.finish()]);
         self.queue.present(output);
+        Drawn::Done
     }
 }
 
@@ -961,7 +1076,7 @@ fn app_icon() -> Option<Icon> {
     match decoded {
         Ok(icon) => Some(icon),
         Err(err) => {
-            eprintln!("{err:#}");
+            warn!("{err:#}");
             None
         }
     }
@@ -974,5 +1089,39 @@ mod tests {
     #[test]
     fn app_icon_decodes() {
         assert!(app_icon().is_some());
+    }
+
+    #[test]
+    fn a_click_on_the_black_bars_is_not_sent() {
+        let mut held = Held::default();
+        assert!(!mouse_button(&mut held, MouseButton::Left, true, false));
+        assert!(!mouse_button(&mut held, MouseButton::Left, false, true));
+    }
+
+    #[test]
+    fn a_button_pressed_in_the_picture_is_released_outside_it() {
+        let mut held = Held::default();
+        assert!(mouse_button(&mut held, MouseButton::Left, true, true));
+        assert!(mouse_button(&mut held, MouseButton::Left, false, false));
+        assert!(held.drain().is_empty());
+    }
+
+    #[test]
+    fn buttons_still_held_are_let_go_together() {
+        let mut held = Held::default();
+        mouse_button(&mut held, MouseButton::Left, true, true);
+        mouse_button(&mut held, MouseButton::Right, true, true);
+        mouse_button(&mut held, MouseButton::Left, false, true);
+        assert_eq!(held.drain(), vec![MouseButton::Right]);
+        assert!(held.drain().is_empty());
+    }
+
+    #[test]
+    fn a_key_pressed_twice_is_released_once() {
+        let mut held = Held::default();
+        held.press(4u16);
+        held.press(4);
+        assert!(held.release(4));
+        assert!(!held.release(4));
     }
 }

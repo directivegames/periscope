@@ -18,28 +18,52 @@ pub enum Change {
     Asked,
 }
 
-/// Browses until `change` returns false, telling it about each host that
-/// comes and goes. Blocks, so run it on a thread of its own. mDNS asks
-/// again every few seconds, so `change` hears something often.
-pub fn watch(mut change: impl FnMut(Change) -> bool) -> anyhow::Result<()> {
+/// A search started by [`watch`]. Dropping it stops the search, its mDNS
+/// daemon and its thread.
+pub struct Watch {
+    mdns: ServiceDaemon,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // The thread's events end when the daemon does.
+        let _ = self.mdns.shutdown();
+    }
+}
+
+/// Browses on a thread of its own, telling `change` about each host that
+/// comes and goes, until `change` returns false or the [`Watch`] is
+/// dropped.
+pub fn watch(mut change: impl FnMut(Change) -> bool + Send + 'static) -> anyhow::Result<Watch> {
     let mdns = ServiceDaemon::new().context("could not start mDNS")?;
     let events = mdns.browse(SERVICE_TYPE).context("could not browse mDNS")?;
-    while let Ok(event) = events.recv() {
-        let keep_going = match event {
-            ServiceEvent::ServiceResolved(service) => match seen(&service) {
-                Some(host) => change(Change::Found(host)),
-                None => true,
-            },
-            ServiceEvent::ServiceRemoved(_, fullname) => change(Change::Gone(instance(&fullname))),
-            ServiceEvent::SearchStarted(_) => change(Change::Asked),
-            _ => true,
-        };
-        if !keep_going {
-            break;
-        }
+    let daemon = mdns.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mdns".into())
+        .spawn(move || {
+            while let Ok(event) = events.recv() {
+                let keep_going = match event {
+                    ServiceEvent::ServiceResolved(service) => match seen(&service) {
+                        Some(host) => change(Change::Found(host)),
+                        None => true,
+                    },
+                    ServiceEvent::ServiceRemoved(_, fullname) => {
+                        change(Change::Gone(instance(&fullname)))
+                    }
+                    ServiceEvent::SearchStarted(_) => change(Change::Asked),
+                    _ => true,
+                };
+                if !keep_going {
+                    break;
+                }
+            }
+            let _ = daemon.shutdown();
+        });
+    if let Err(err) = spawned {
+        let _ = mdns.shutdown();
+        return Err(err).context("could not start looking for hosts");
     }
-    let _ = mdns.shutdown();
-    Ok(())
+    Ok(Watch { mdns })
 }
 
 /// The host's name, from the service's full name.
@@ -99,10 +123,10 @@ pub fn find_host(wait: Duration, trusted: &TrustStore) -> anyhow::Result<Host> {
     let _ = mdns.shutdown();
 
     if hosts.len() > 1 {
-        println!("Hosts found:");
+        say!("Hosts found:");
         for (host, paired) in &hosts {
             let note = if *paired { " (paired)" } else { "" };
-            println!("  {} at {}{note}", host.name, host.addr);
+            say!("  {} at {}{note}", crate::printable(&host.name), host.addr);
         }
     }
     if hosts.is_empty() {

@@ -2,8 +2,9 @@
 //! control stream.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, bail};
 use periscope_core::identity::{Fingerprint, Identity};
@@ -70,10 +71,28 @@ pub struct Session {
     endpoint: quinn::Endpoint,
 }
 
+/// What goes to the task that writes the control stream.
+enum Outgoing {
+    Message(ControlMessage),
+    /// Finish the stream once what came before is written, wait a moment
+    /// for the host to have it all, then say so.
+    Finish(tokio::sync::oneshot::Sender<()>),
+}
+
+/// Queues control messages for the host.
+#[derive(Clone)]
+struct Control(mpsc::UnboundedSender<Outgoing>);
+
+impl Control {
+    fn send(&self, message: ControlMessage) {
+        let _ = self.0.send(Outgoing::Message(message));
+    }
+}
+
 /// Sends input to the host, and closes the connection.
 #[derive(Clone)]
 pub struct Stream {
-    control: mpsc::UnboundedSender<ControlMessage>,
+    control: Control,
     /// Swap Control and Command, between a Mac and another system.
     swap_keys: bool,
     conn: quinn::Connection,
@@ -89,35 +108,43 @@ impl Stream {
             },
             other => other,
         };
-        let _ = self.control.send(ControlMessage::Input(event));
+        self.control.send(ControlMessage::Input(event));
     }
 
     /// Asks the host to press Ctrl+Alt+Del, which it cannot get as keys.
     pub fn send_ctrl_alt_del(&self) {
-        let _ = self.control.send(ControlMessage::SecureAttention);
+        self.control.send(ControlMessage::SecureAttention);
     }
 
     /// Asks the host to send a whole picture again, even if the screen has
     /// not changed.
     pub fn request_keyframe(&self) {
-        let _ = self.control.send(ControlMessage::RequestKeyframe);
+        self.control.send(ControlMessage::RequestKeyframe);
     }
 
     /// Asks the host for another of its screens. The host answers with
     /// [`Event::ScreenChanged`].
     pub fn select_screen(&self, index: usize) {
-        let _ = self.control.send(ControlMessage::SelectScreen {
+        self.control.send(ControlMessage::SelectScreen {
             index: index as u32,
         });
     }
 
     /// Closes the connection and waits a moment for the host to hear it,
     /// so it does not wait for a timeout. Call before the program exits.
+    /// Input sent before, such as keys let go, reaches the host first.
     pub async fn close(&self) {
+        let (done, finished) = tokio::sync::oneshot::channel();
+        if self.control.0.send(Outgoing::Finish(done)).is_ok() {
+            let _ = tokio::time::timeout(FINISH_WAIT * 2, finished).await;
+        }
         self.conn.close(0u32.into(), b"bye");
         drain(&self.endpoint).await;
     }
 }
+
+/// How long closing waits for the host to have the last control messages.
+const FINISH_WAIT: Duration = Duration::from_millis(300);
 
 async fn drain(endpoint: &quinn::Endpoint) {
     let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
@@ -129,12 +156,15 @@ pub struct Trust<'a> {
     pub hosts: &'a mut TrustStore,
     /// This machine's name, which the host shows and keeps.
     pub name: &'a str,
+    /// The host's fingerprint, when the caller knows which host it means.
+    /// A host with another certificate is refused before anything is sent.
+    pub expected: Option<Fingerprint>,
 }
 
-/// Connects and gets through the handshake. If the host is not paired yet,
 /// How long to wait for a host to answer.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Connects and gets through the handshake. If the host is not paired yet,
 /// `ask_code` is called for the code the host shows, and the two pair.
 pub async fn connect(
     addr: SocketAddr,
@@ -193,6 +223,7 @@ async fn handshake(
     ask_code: impl FnOnce() -> anyhow::Result<String>,
 ) -> anyhow::Result<(Welcome, quinn::SendStream, quinn::RecvStream)> {
     let host = peer_fingerprint(conn)?;
+    check_expected(host, trust.expected, host_name)?;
     let paired = trust.hosts.get(host).is_some();
     let (mut send, mut recv) = conn.open_bi().await?;
     send.write_all(
@@ -215,9 +246,9 @@ async fn handshake(
     }
     if let ControlMessage::NeedPairing = answer {
         if paired {
-            println!("{host_name} has forgotten this viewer, so the two must pair again.");
+            say!("{host_name} has forgotten this viewer, so the two must pair again.");
         } else {
-            println!(
+            say!(
                 "{host_name} is not paired with this viewer (host fingerprint {}).",
                 host.short()
             );
@@ -233,7 +264,7 @@ async fn handshake(
         )
         .await?;
         trust.hosts.add(host, host_name)?;
-        println!("Paired with {host_name}. Next time no code is needed.");
+        say!("Paired with {host_name}. Next time no code is needed.");
         answer = read_message(&mut recv)
             .await
             .context("the host did not answer")?;
@@ -288,6 +319,23 @@ async fn pair_with(
     }
 }
 
+/// Refuses a host whose fingerprint is not the one the caller expects, as
+/// when another machine now answers at a paired host's address.
+fn check_expected(
+    host: Fingerprint,
+    expected: Option<Fingerprint>,
+    host_name: &str,
+) -> anyhow::Result<()> {
+    match expected {
+        Some(expected) if expected != host => bail!(
+            "the computer that answered is not the {host_name} this viewer paired with: its fingerprint is {}, not {}. If {host_name} was set up again, forget it and pair again.",
+            host.short(),
+            expected.short()
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// The fingerprint of the certificate the host showed in TLS.
 fn peer_fingerprint(conn: &quinn::Connection) -> anyhow::Result<Fingerprint> {
     let certs = conn
@@ -309,7 +357,8 @@ impl Session {
     ) -> Stream {
         let notify = Arc::new(notify);
         let collected = Arc::new(Mutex::new(Collected::default()));
-        let (control, mut control_rx) = mpsc::unbounded_channel::<ControlMessage>();
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel::<Outgoing>();
+        let control = Control(control_tx);
         let swap_keys = keys::swaps_control_and_command(keys::this_os(), &self.host_os);
         let Session {
             latest,
@@ -322,26 +371,35 @@ impl Session {
 
         // Control messages out.
         tokio::spawn(async move {
-            while let Some(message) = control_rx.recv().await {
-                if send.write_all(&message.encode()).await.is_err() {
-                    break;
+            while let Some(outgoing) = control_rx.recv().await {
+                match outgoing {
+                    Outgoing::Message(message) => {
+                        if send.write_all(&message.encode()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Outgoing::Finish(done) => {
+                        if send.finish().is_ok() {
+                            let _ = tokio::time::timeout(FINISH_WAIT, send.stopped()).await;
+                        }
+                        let _ = done.send(());
+                        break;
+                    }
                 }
             }
         });
 
         if options.ctrl_alt_del {
-            let _ = control.send(ControlMessage::SecureAttention);
+            control.send(ControlMessage::SecureAttention);
         }
 
         let clipboard = options.clipboard.then(|| {
             let control = control.clone();
             periscope_clipboard::Sharing::start(
                 conn.clone(),
-                std::env::temp_dir().join("periscope-clipboard"),
+                clipboard_folder(),
                 true,
-                move |text| {
-                    let _ = control.send(ControlMessage::Clipboard { text });
-                },
+                move |text| control.send(ControlMessage::Clipboard { text }),
             )
         });
 
@@ -353,27 +411,17 @@ impl Session {
             let collected = collected.clone();
             tokio::spawn(async move {
                 let reason = loop {
-                    match read_message(&mut recv).await {
-                        Ok(ControlMessage::CursorShape(image)) => {
-                            notify(Event::CursorShape(Arc::new(image)))
+                    let message = match read_control(&mut recv).await {
+                        Ok(Ok(message)) => message,
+                        // The stream is still in step: skip the message.
+                        Ok(Err(err)) => {
+                            warn!("could not read a control message from the host: {err:#}");
+                            continue;
                         }
-                        Ok(ControlMessage::CursorPosition { x, y, visible }) => {
-                            notify(Event::CursorPosition { x, y, visible })
+                        Err(Gone::BadLength(err)) => {
+                            break format!("the host sent a bad control message: {err:#}");
                         }
-                        Ok(ControlMessage::ScreenChanged { index, first_frame }) => {
-                            latest.new_screen(first_frame);
-                            notify(Event::ScreenChanged(index as usize))
-                        }
-                        Ok(ControlMessage::Clipboard { text }) => {
-                            if let Some(clipboard) = &clipboard {
-                                clipboard.text_from_peer(text);
-                            }
-                        }
-                        Ok(ControlMessage::HostStats(host)) => {
-                            collected.lock().unwrap().host = Some(host);
-                        }
-                        Ok(message) => break format!("unexpected message {message:?}"),
-                        Err(_) => match conn.closed().await {
+                        Err(Gone::Closed) => match conn.closed().await {
                             quinn::ConnectionError::LocallyClosed => return,
                             // The host's own words, such as why it ended.
                             quinn::ConnectionError::ApplicationClosed(close)
@@ -383,6 +431,28 @@ impl Session {
                             }
                             err => break err.to_string(),
                         },
+                    };
+                    match message {
+                        ControlMessage::CursorShape(image) => {
+                            notify(Event::CursorShape(Arc::new(image)))
+                        }
+                        ControlMessage::CursorPosition { x, y, visible } => {
+                            notify(Event::CursorPosition { x, y, visible })
+                        }
+                        ControlMessage::ScreenChanged { index, first_frame } => {
+                            latest.new_screen(first_frame);
+                            notify(Event::ScreenChanged(index as usize))
+                        }
+                        ControlMessage::Clipboard { text } => {
+                            if let Some(clipboard) = &clipboard {
+                                clipboard.text_from_peer(text);
+                            }
+                        }
+                        ControlMessage::HostStats(host) => {
+                            collected.lock().unwrap().host = Some(host);
+                        }
+                        ControlMessage::Rejected { reason } => break reason,
+                        other => warn!("ignored an unexpected message from the host: {other:?}"),
                     }
                 };
                 notify(Event::Closed(reason));
@@ -390,14 +460,18 @@ impl Session {
         }
 
         // Video: datagrams to frames on this task, decoding on a thread.
-        let (frames_tx, frames_rx) = std::sync::mpsc::channel::<EncodedFrame>();
+        // The queue between them is short: a decoder that falls behind
+        // loses frames and catches up at a keyframe, rather than lagging.
+        let (frames_tx, frames_rx) = std::sync::mpsc::sync_channel::<EncodedFrame>(FRAME_QUEUE);
+        // The decode thread asks for a keyframe through here after an error,
+        // with the id of the frame that failed.
+        let (recover_tx, mut recover_rx) = mpsc::unbounded_channel::<u32>();
         {
-            let control = control.clone();
             let notify = notify.clone();
             let collected = collected.clone();
             let software = options.software;
             std::thread::spawn(move || {
-                decode(frames_rx, latest, control, notify, collected, software)
+                decode(frames_rx, latest, recover_tx, notify, collected, software)
             });
         }
         {
@@ -406,26 +480,74 @@ impl Session {
             let conn = conn.clone();
             tokio::spawn(async move {
                 let mut reassembler = Reassembler::new();
-                let mut asked = KeyframeAsker::default();
-                // Ask at once: the host may have sent the first keyframe
-                // before this task started listening.
-                asked.ask(&control);
-                while let Ok(datagram) = conn.read_datagram().await {
-                    collected.lock().unwrap().received += datagram.len() as u64;
-                    let pushed = match reassembler.push(&datagram) {
-                        Ok(pushed) => pushed,
-                        Err(err) => {
-                            eprintln!("bad video datagram: {err:#}");
-                            continue;
-                        }
-                    };
-                    if pushed.request_keyframe && asked.ask(&control) {
+                let mut asker = KeyframeAsker::default();
+                let ask = |asker: &mut KeyframeAsker| {
+                    if asker.ask(Instant::now()) {
+                        control.send(ControlMessage::RequestKeyframe);
                         collected.lock().unwrap().keyframes_asked += 1;
                     }
-                    if let Some(frame) = pushed.frame
-                        && frames_tx.send(frame).is_err()
-                    {
-                        break;
+                };
+                // Ask at once: the host may have sent the first keyframe
+                // before this task started listening.
+                ask(&mut asker);
+                let mut last_datagram = Instant::now();
+                // The newest keyframe given to the decoder.
+                let mut last_keyframe: Option<u32> = None;
+                let mut tick = tokio::time::interval(TICK);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        datagram = conn.read_datagram() => {
+                            let Ok(datagram) = datagram else { break };
+                            last_datagram = Instant::now();
+                            collected.lock().unwrap().received += datagram.len() as u64;
+                            let pushed = match reassembler.push(&datagram) {
+                                Ok(pushed) => pushed,
+                                Err(err) => {
+                                    warn!("bad video datagram: {err:#}");
+                                    continue;
+                                }
+                            };
+                            if pushed.request_keyframe {
+                                ask(&mut asker);
+                            }
+                            let Some(frame) = pushed.frame else { continue };
+                            let (id, keyframe) = (frame.id, frame.keyframe);
+                            match frames_tx.try_send(frame) {
+                                Ok(()) => {
+                                    if keyframe {
+                                        last_keyframe = Some(id);
+                                    }
+                                }
+                                // The decoder is behind: start again from
+                                // a keyframe rather than wait for it.
+                                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                                    reassembler.skip_to_keyframe();
+                                    ask(&mut asker);
+                                }
+                                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                            }
+                        }
+                        failed = recover_rx.recv() => {
+                            let Some(failed) = failed else { break };
+                            // A keyframe after the failed frame is on its
+                            // way to the decoder already, and recovers it.
+                            if last_keyframe.is_none_or(|k| !is_at_or_after(k, failed.wrapping_add(1))) {
+                                reassembler.skip_to_keyframe();
+                                ask(&mut asker);
+                            }
+                        }
+                        _ = tick.tick() => {
+                            // A frame whose last chunk was lost, on a screen
+                            // that then stayed still, would wait for ever.
+                            if last_datagram.elapsed() >= SILENCE && reassembler.give_up_partial() {
+                                ask(&mut asker);
+                            }
+                            // The keyframe asked for may be lost too.
+                            if reassembler.waiting_for_keyframe() {
+                                ask(&mut asker);
+                            }
+                        }
                     }
                 }
             });
@@ -454,7 +576,7 @@ impl Session {
                     let current = collected.lock().unwrap().clone();
                     let stats = current.stats_since(&last.1, now - last.0, conn.rtt());
                     if every_second {
-                        println!(
+                        say!(
                             "{}{}",
                             crate::hosts_window::STATS,
                             stats.summary().join(" · ")
@@ -462,7 +584,7 @@ impl Session {
                     } else if now - logged.0 >= LOG_PERIOD {
                         let over = current.stats_since(&logged.1, now - logged.0, conn.rtt());
                         if over.width > 0 {
-                            println!("{}", over.log_line());
+                            say!("{}", over.log_line());
                         }
                         logged = (now, current.clone());
                     }
@@ -481,8 +603,62 @@ impl Session {
     }
 }
 
+/// How many whole frames may wait for the decoder.
+const FRAME_QUEUE: usize = 3;
+
+/// How often the video task checks for lost video when no datagram comes.
+const TICK: Duration = Duration::from_millis(50);
+
+/// After this long without a datagram, a frame still missing chunks will
+/// not be completed.
+const SILENCE: Duration = Duration::from_millis(150);
+
+/// How often to ask for a keyframe at most. Until one comes, the video task
+/// asks again this often.
+const ASK_AGAIN: Duration = Duration::from_millis(250);
+
 /// How often a session run from a terminal prints its stats.
 const LOG_PERIOD: Duration = Duration::from_secs(5);
+
+/// Where this session receives copied images and files: a folder of its
+/// own, so sessions do not delete each other's. Folders that earlier
+/// sessions left more than a day ago are removed.
+fn clipboard_folder() -> PathBuf {
+    let base = std::env::temp_dir().join("periscope-clipboard");
+    let own = std::process::id().to_string();
+    remove_stale(&base, &own, SystemTime::now());
+    base.join(own)
+}
+
+/// How old another session's clipboard folder must be to be removed.
+const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Removes what is in `base`, other than `own`, that was last changed more
+/// than [`STALE_AFTER`] before `now`. Errors are ignored: another session
+/// may be using it, and it does no harm left there.
+fn remove_stale(base: &Path, own: &str, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name() == own {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if is_stale(modified, now) {
+            let path = entry.path();
+            let _ = std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path));
+        }
+    }
+}
+
+/// Whether something last changed at `modified` is old enough to remove.
+fn is_stale(modified: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|age| age > STALE_AFTER)
+}
 
 /// What the network tasks and the decode thread count for the stats.
 #[derive(Default, Clone)]
@@ -530,51 +706,120 @@ impl Collected {
     }
 }
 
-/// Asks for keyframes, but not more than a few times a second: a keyframe
-/// takes a while to arrive, and every loss until then would ask again.
+/// Decides when to ask for keyframes: not more than a few times a second,
+/// since a keyframe takes a while to arrive and every loss until then
+/// would ask again.
 #[derive(Default)]
 struct KeyframeAsker {
     last: Option<Instant>,
 }
 
 impl KeyframeAsker {
-    /// Returns whether it asked.
-    fn ask(&mut self, control: &mpsc::UnboundedSender<ControlMessage>) -> bool {
+    /// Returns whether to ask now.
+    fn ask(&mut self, now: Instant) -> bool {
         if self
             .last
-            .is_some_and(|last| last.elapsed() <= Duration::from_millis(250))
+            .is_some_and(|last| now.saturating_duration_since(last) < ASK_AGAIN)
         {
             return false;
         }
-        self.last = Some(Instant::now());
-        let _ = control.send(ControlMessage::RequestKeyframe);
+        self.last = Some(now);
         true
+    }
+}
+
+/// How the decode thread gets over errors.
+///
+/// After an error it skips frames until a keyframe, since frames that
+/// refer to a broken one decode as garbage. A decoder that keeps failing,
+/// such as one whose GPU device was lost, is opened again, and in the end
+/// replaced by the software decoder.
+#[derive(Debug, Default)]
+struct Recovery {
+    /// Skipping frames until a keyframe.
+    skipping: bool,
+    /// Errors since the last picture.
+    failures: u32,
+    /// Times the decoder was opened again since the last picture.
+    reopened: u32,
+}
+
+/// What to do after a decoder error.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterError {
+    /// Ask for a keyframe and skip to it.
+    Skip,
+    /// Also open the decoder again, in software if `software`.
+    Reopen { software: bool },
+}
+
+/// Errors in a row before the decoder is opened again.
+const REOPEN_AFTER: u32 = 3;
+
+/// Times the GPU decoder is opened again before software takes over.
+const GPU_REOPENS: u32 = 1;
+
+impl Recovery {
+    /// Whether to decode this frame.
+    fn wants(&mut self, keyframe: bool) -> bool {
+        if keyframe {
+            self.skipping = false;
+        }
+        !self.skipping
+    }
+
+    /// A picture came out: the decoder works.
+    fn decoded(&mut self) {
+        self.failures = 0;
+        self.reopened = 0;
+    }
+
+    /// The decoder failed on a frame.
+    fn failed(&mut self, software: bool) -> AfterError {
+        self.skipping = true;
+        self.failures += 1;
+        if self.failures < REOPEN_AFTER {
+            return AfterError::Skip;
+        }
+        self.failures = 0;
+        self.reopened += 1;
+        AfterError::Reopen {
+            software: software || self.reopened > GPU_REOPENS,
+        }
     }
 }
 
 fn decode(
     frames: std::sync::mpsc::Receiver<EncodedFrame>,
     latest: Arc<Latest>,
-    control: mpsc::UnboundedSender<ControlMessage>,
+    recover: mpsc::UnboundedSender<u32>,
     notify: Arc<dyn Fn(Event) + Send + Sync>,
     collected: Arc<Mutex<Collected>>,
-    software: bool,
+    mut software: bool,
 ) {
-    let mut decoder = match crate::decode::open(software) {
+    let open = |software: bool| match crate::decode::open(software) {
         Ok((decoder, name)) => {
-            println!("Video: {name}");
-            collected.lock().unwrap().decoder = name.to_string();
-            decoder
+            say!("Video: {name}");
+            collected.lock().unwrap().decoder = name;
+            Some(decoder)
         }
         Err(err) => {
             notify(Event::Closed(format!("could not start a decoder: {err:#}")));
-            return;
+            None
         }
     };
+    let Some(mut decoder) = open(software) else {
+        return;
+    };
+    let mut recovery = Recovery::default();
     for frame in frames {
+        if !recovery.wants(frame.keyframe) {
+            continue;
+        }
         let started = Instant::now();
         match decoder.decode(&frame.data) {
             Ok(Some(picture)) => {
+                recovery.decoded();
                 {
                     let mut collected = collected.lock().unwrap();
                     collected.decoded.add(frame.data.len(), started.elapsed());
@@ -586,9 +831,18 @@ fn decode(
             }
             Ok(None) => {}
             Err(err) => {
-                eprintln!("could not decode frame {}: {err:#}", frame.id);
-                let _ = control.send(ControlMessage::RequestKeyframe);
-                collected.lock().unwrap().keyframes_asked += 1;
+                warn!("could not decode frame {}: {err:#}", frame.id);
+                if let AfterError::Reopen { software: soft } = recovery.failed(software) {
+                    warn!("The decoder keeps failing, so it starts again.");
+                    // Let go of the old one first: it may hold the GPU.
+                    drop(decoder);
+                    software = soft;
+                    match open(software) {
+                        Some(new) => decoder = new,
+                        None => return,
+                    }
+                }
+                let _ = recover.send(frame.id);
             }
         }
     }
@@ -654,6 +908,28 @@ async fn read_message(recv: &mut quinn::RecvStream) -> anyhow::Result<ControlMes
     let mut buf = vec![0u8; wire::decode_len(len)?];
     recv.read_exact(&mut buf).await?;
     ControlMessage::decode(&buf)
+}
+
+/// Why no more control messages can be read.
+enum Gone {
+    /// The stream or the connection ended.
+    Closed,
+    /// A message length out of range: the stream is out of step.
+    BadLength(anyhow::Error),
+}
+
+/// Reads one control message in a session. The outer error means no more
+/// can be read. The inner one is a message that could not be decoded, such
+/// as one from a newer version; the next one can still be read.
+async fn read_control(
+    recv: &mut quinn::RecvStream,
+) -> Result<anyhow::Result<ControlMessage>, Gone> {
+    let mut len = [0u8; 4];
+    recv.read_exact(&mut len).await.map_err(|_| Gone::Closed)?;
+    let len = wire::decode_len(len).map_err(Gone::BadLength)?;
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf).await.map_err(|_| Gone::Closed)?;
+    Ok(ControlMessage::decode(&buf))
 }
 
 fn client_config(identity: &Identity) -> anyhow::Result<quinn::ClientConfig> {
@@ -768,5 +1044,80 @@ mod tests {
         assert!(is_at_or_after(2, u32::MAX - 1));
         assert!(!is_at_or_after(u32::MAX - 1, 2));
         assert!(is_at_or_after(8, 8));
+    }
+
+    #[test]
+    fn keyframes_are_asked_for_at_most_every_250_ms() {
+        let start = Instant::now();
+        let mut asker = KeyframeAsker::default();
+        assert!(asker.ask(start));
+        assert!(!asker.ask(start + Duration::from_millis(100)));
+        assert!(!asker.ask(start + Duration::from_millis(249)));
+        assert!(asker.ask(start + Duration::from_millis(250)));
+        assert!(!asker.ask(start + Duration::from_millis(300)));
+        assert!(asker.ask(start + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn after_a_decoder_error_frames_are_skipped_until_a_keyframe() {
+        let mut recovery = Recovery::default();
+        assert!(recovery.wants(false));
+        assert_eq!(recovery.failed(false), AfterError::Skip);
+        assert!(!recovery.wants(false));
+        assert!(recovery.wants(true));
+        assert!(recovery.wants(false));
+    }
+
+    #[test]
+    fn a_decoder_that_keeps_failing_is_opened_again_then_replaced_by_software() {
+        let mut recovery = Recovery::default();
+        assert_eq!(recovery.failed(false), AfterError::Skip);
+        assert_eq!(recovery.failed(false), AfterError::Skip);
+        assert_eq!(
+            recovery.failed(false),
+            AfterError::Reopen { software: false }
+        );
+        assert_eq!(recovery.failed(false), AfterError::Skip);
+        assert_eq!(recovery.failed(false), AfterError::Skip);
+        assert_eq!(
+            recovery.failed(false),
+            AfterError::Reopen { software: true }
+        );
+    }
+
+    #[test]
+    fn a_picture_resets_the_count_of_decoder_errors() {
+        let mut recovery = Recovery::default();
+        recovery.failed(false);
+        recovery.failed(false);
+        recovery.wants(true);
+        recovery.decoded();
+        assert_eq!(recovery.failed(false), AfterError::Skip);
+        assert_eq!(recovery.failed(false), AfterError::Skip);
+        assert_eq!(
+            recovery.failed(false),
+            AfterError::Reopen { software: false }
+        );
+    }
+
+    #[test]
+    fn clipboard_folders_older_than_a_day_are_stale() {
+        let now = SystemTime::now();
+        let hour = Duration::from_secs(60 * 60);
+        assert!(!is_stale(now - hour, now));
+        assert!(!is_stale(now - 23 * hour, now));
+        assert!(is_stale(now - 25 * hour, now));
+        // A clock that went back is not a reason to delete.
+        assert!(!is_stale(now + hour, now));
+    }
+
+    #[test]
+    fn another_host_than_the_one_expected_is_refused() {
+        let paired = Fingerprint([1; 32]);
+        let other = Fingerprint([2; 32]);
+        assert!(check_expected(paired, Some(paired), "office").is_ok());
+        assert!(check_expected(other, None, "office").is_ok());
+        let err = check_expected(other, Some(paired), "office").unwrap_err();
+        assert!(format!("{err:#}").contains("not the office this viewer paired with"));
     }
 }
