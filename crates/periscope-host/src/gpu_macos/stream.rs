@@ -132,6 +132,7 @@ pub struct Stream {
     latest: Arc<Latest>,
     size: (u32, u32),
     screen_size: (u32, u32),
+    max_width: Option<u32>,
 }
 
 // SAFETY: SCStream's methods may be called from any thread; the source is
@@ -189,15 +190,7 @@ impl Stream {
                 &NSArray::from_retained_slice(&own),
             );
 
-            let configuration = SCStreamConfiguration::new();
-            configuration.setWidth(size.0 as usize);
-            configuration.setHeight(size.1 as usize);
-            configuration.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-            configuration.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_601_4);
-            configuration.setShowsCursor(true);
-            configuration.setQueueDepth(3);
-            configuration.setMinimumFrameInterval(CMTime::new(1, 60));
-
+            let configuration = configuration(size);
             let latest = Arc::new(Latest::default());
             let output = Output::new(latest.clone());
             let queue = DispatchQueue::new("periscope screen", DispatchQueueAttr::SERIAL);
@@ -222,8 +215,41 @@ impl Stream {
                 latest,
                 size,
                 screen_size,
+                max_width,
             })
         }
+    }
+
+    /// Makes the images fit a viewer window of `window` pixels, or the
+    /// screen if `None`. The window server scales them, so this costs
+    /// nothing; images of the new size follow shortly.
+    pub fn fit_window(&mut self, window: Option<(u32, u32)>) -> anyhow::Result<()> {
+        let (screen_w, screen_h) = self.screen_size;
+        let limit = scale::narrowest(
+            self.max_width,
+            window.and_then(|window| scale::width_for_window(self.screen_size, window)),
+        );
+        let size = scale::fit_h264(screen_w, screen_h, limit);
+        if size == self.size {
+            return Ok(());
+        }
+        let (tx, rx) = sync_channel(1);
+        let handler = RcBlock::new(move |error: *mut NSError| {
+            // SAFETY: ScreenCaptureKit passes a valid error or null.
+            let _ = tx.send(unsafe { error.as_ref() }.map(message));
+        });
+        // SAFETY: the handler lives until it is called.
+        unsafe {
+            self.stream
+                .updateConfiguration_completionHandler(&configuration(size), Some(&handler))
+        };
+        match rx.recv_timeout(WAIT) {
+            Ok(None) => {}
+            Ok(Some(err)) => return Err(err).context("could not change the capture size"),
+            Err(_) => anyhow::bail!("the capture size did not change in time"),
+        }
+        self.size = size;
+        Ok(())
     }
 
     /// The size of the images.
@@ -273,6 +299,23 @@ impl Stream {
             .wait_timeout_while(frame, wait, |frame| frame.is_none())
             .ok()?;
         frame.take()
+    }
+}
+
+/// How the stream captures: NV12 at `size`, with the pointer, at up to
+/// 60 fps.
+fn configuration(size: (u32, u32)) -> Retained<SCStreamConfiguration> {
+    // SAFETY: plain setters on a new configuration.
+    unsafe {
+        let configuration = SCStreamConfiguration::new();
+        configuration.setWidth(size.0 as usize);
+        configuration.setHeight(size.1 as usize);
+        configuration.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        configuration.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_601_4);
+        configuration.setShowsCursor(true);
+        configuration.setQueueDepth(3);
+        configuration.setMinimumFrameInterval(CMTime::new(1, 60));
+        configuration
     }
 }
 

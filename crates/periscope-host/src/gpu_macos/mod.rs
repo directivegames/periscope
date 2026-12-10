@@ -56,6 +56,13 @@ impl Source for GpuSource {
         self.stream.start()
     }
 
+    fn fit_window(&mut self, window: Option<(u32, u32)>) {
+        // A failure keeps the old size: the video still works.
+        if let Err(err) = self.stream.fit_window(window) {
+            eprintln!("{err:#}");
+        }
+    }
+
     fn stop(&mut self) {
         self.stream.stop();
     }
