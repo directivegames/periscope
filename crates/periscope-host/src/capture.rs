@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use periscope_core::stats::{self, Rates, Totals};
-use periscope_core::video::{EncodedFrame, packetize};
+use periscope_core::video::{EncodedFrame, PARITY_GROUP, packetize, packetize_with_parity};
 use periscope_core::wire::{ControlMessage, HostStats};
 
 use crate::outbox::Outbox;
@@ -24,6 +24,23 @@ use crate::screens::Screen;
 /// What the host sent over the last second, and the frame size, for the
 /// session file. `None` until the first second is up.
 pub type Sent = Arc<Mutex<Option<(Rates, (u32, u32))>>>;
+
+/// What a session's video thread shares with the session.
+#[derive(Clone)]
+pub struct Link {
+    pub conn: quinn::Connection,
+    /// Frame ids, which keep rising when the viewer switches screens and
+    /// the stream starts again.
+    pub ids: Arc<AtomicU32>,
+    /// `HostStats` go here about once a second.
+    pub out: Outbox,
+    /// The same numbers, for the session file.
+    pub sent: Sent,
+    /// The viewer's window size, packed by [`pack_window`].
+    pub window: Arc<AtomicU64>,
+    /// Send parity datagrams, for a viewer that can rebuild lost chunks.
+    pub parity: bool,
+}
 
 /// One encoded frame and what it cost.
 pub struct Encoded {
@@ -105,38 +122,32 @@ impl Capture {
     /// Captures, encodes and sends until `stop` is set or the connection
     /// closes. Runs on its own thread: it blocks. An error means the
     /// capture is broken and must be opened again.
-    /// Frame ids come from `ids`, so they keep rising when the viewer
-    /// switches screens and the stream starts again. `HostStats` go to
-    /// `out` about once a second, and the same numbers into `sent`.
-    /// `window` is the viewer's window size, packed by [`pack_window`].
-    #[allow(clippy::too_many_arguments)]
     pub fn stream(
         &mut self,
-        conn: &quinn::Connection,
+        link: &Link,
         want_keyframe: &AtomicBool,
         stop: &AtomicBool,
-        ids: &AtomicU32,
-        out: &Outbox,
-        sent: &Sent,
-        window: &AtomicU64,
     ) -> anyhow::Result<()> {
         self.source.start()?;
-        let result = self.stream_started(conn, want_keyframe, stop, ids, out, sent, window);
+        let result = self.stream_started(link, want_keyframe, stop);
         self.source.stop();
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn stream_started(
         &mut self,
-        conn: &quinn::Connection,
+        link: &Link,
         want_keyframe: &AtomicBool,
         stop: &AtomicBool,
-        ids: &AtomicU32,
-        out: &Outbox,
-        sent: &Sent,
-        window: &AtomicU64,
     ) -> anyhow::Result<()> {
+        let Link {
+            conn,
+            ids,
+            out,
+            sent,
+            window,
+            parity,
+        } = link;
         let mut stats = Stats::new(self.source.describe());
         let mut room = Room::default();
         // Not a packed size, so the first look applies the window's.
@@ -166,7 +177,11 @@ impl Capture {
                 let max = conn
                     .max_datagram_size()
                     .context("the viewer does not accept datagrams")?;
-                let datagrams = packetize(&encoded, max)?;
+                let datagrams = if *parity {
+                    packetize_with_parity(&encoded, max, PARITY_GROUP)?
+                } else {
+                    packetize(&encoded, max)?
+                };
                 let bytes = datagrams.iter().map(|d| d.len()).sum();
                 if !room.send(encoded.keyframe, bytes, conn.datagram_send_buffer_space()) {
                     want_keyframe.store(true, Ordering::Relaxed);
@@ -190,25 +205,19 @@ impl Capture {
 
 /// Starts streaming on a new thread. The thread hands the capture back when
 /// it ends, or `None` if the capture broke.
-#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     mut capture: Capture,
-    conn: quinn::Connection,
+    link: Link,
     want_keyframe: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    ids: Arc<AtomicU32>,
-    out: Outbox,
-    sent: Sent,
-    window: Arc<AtomicU64>,
 ) -> std::thread::JoinHandle<Option<Capture>> {
-    std::thread::spawn(move || {
-        match capture.stream(&conn, &want_keyframe, &stop, &ids, &out, &sent, &window) {
-            Ok(()) => Some(capture),
-            Err(err) => {
-                eprintln!("video stopped: {err:#}");
-                conn.close(1u32.into(), format!("video stopped: {err:#}").as_bytes());
-                None
-            }
+    std::thread::spawn(move || match capture.stream(&link, &want_keyframe, &stop) {
+        Ok(()) => Some(capture),
+        Err(err) => {
+            eprintln!("video stopped: {err:#}");
+            link.conn
+                .close(1u32.into(), format!("video stopped: {err:#}").as_bytes());
+            None
         }
     })
 }

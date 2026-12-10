@@ -467,6 +467,7 @@ async fn serve(
     // The host serves one viewer at a time, so `handshake` gives each step
     // its own time limit.
     let (mut send, mut recv, viewer) = handshake(&conn, host).await?;
+    let parity = wire::version_at_least(&viewer.version, wire::PARITY_SINCE);
 
     // What the video thread sends, for the status file.
     let sent = capture::Sent::default();
@@ -510,23 +511,17 @@ async fn serve(
     // session, and its order can change.
     let mut shown = screens[0].info.name.clone();
     let rect = Arc::new(Mutex::new(screens[0].rect));
-    let ids = Arc::new(AtomicU32::new(0));
-    // The viewer's window size, which the video fits; 0 until it says.
-    let window = Arc::new(AtomicU64::new(0));
+    let link = capture::Link {
+        conn: conn.clone(),
+        ids: Arc::new(AtomicU32::new(0)),
+        out: out.clone(),
+        sent: sent.clone(),
+        // The viewer's window size, which the video fits; 0 until it says.
+        window: Arc::new(AtomicU64::new(0)),
+        parity,
+    };
     // `None` only if starting another screen failed, which ends the session.
-    let mut video = Some(
-        Video::start(
-            captures,
-            options,
-            &screens[0],
-            &conn,
-            &ids,
-            &out,
-            &sent,
-            &window,
-        )
-        .await?,
-    );
+    let mut video = Some(Video::start(captures, options, &screens[0], &link).await?);
     let input =
         (!options.view_only).then(|| input::spawn(rect.clone(), host.asked_for_input.clone()));
     // Until the session ends, which drops it.
@@ -607,23 +602,12 @@ async fn serve(
                 // the viewer can tell old frames from new ones.
                 let _ = out.send(ControlMessage::ScreenChanged {
                     index: index as u32,
-                    first_frame: ids.load(Ordering::Relaxed),
+                    first_frame: link.ids.load(Ordering::Relaxed),
                 });
                 shown = screens[index].info.name.clone();
                 *rect.lock().unwrap() = screens[index].rect;
                 // Opening a screen can take a while, so it runs off this task.
-                match Video::start(
-                    captures,
-                    options,
-                    &screens[index],
-                    &conn,
-                    &ids,
-                    &out,
-                    &sent,
-                    &window,
-                )
-                .await
-                {
+                match Video::start(captures, options, &screens[index], &link).await {
                     Ok(started) => video = Some(started),
                     Err(err) => break Err(err),
                 }
@@ -635,7 +619,8 @@ async fn serve(
                 }
             }
             Ok(ControlMessage::WindowSize { width, height }) => {
-                window.store(capture::pack_window(width, height), Ordering::Relaxed);
+                link.window
+                    .store(capture::pack_window(width, height), Ordering::Relaxed);
             }
             Ok(ControlMessage::SecureAttention) => {
                 if !options.view_only {
@@ -670,16 +655,11 @@ struct Video {
 
 impl Video {
     /// Starts streaming `screen`, with a capture from `captures` or a new one.
-    #[allow(clippy::too_many_arguments)]
     async fn start(
         captures: &mut HashMap<String, capture::Capture>,
         options: &Options,
         screen: &screens::Screen,
-        conn: &quinn::Connection,
-        ids: &Arc<AtomicU32>,
-        out: &outbox::Outbox,
-        sent: &capture::Sent,
-        window: &Arc<AtomicU64>,
+        link: &capture::Link,
     ) -> anyhow::Result<Self> {
         let name = screen.info.name.clone();
         let capture = match captures.remove(&name) {
@@ -695,16 +675,7 @@ impl Video {
         // A new viewer, or a viewer on a new screen, starts from a keyframe.
         let want_keyframe = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
-        let thread = capture::spawn(
-            capture,
-            conn.clone(),
-            want_keyframe.clone(),
-            stop.clone(),
-            ids.clone(),
-            out.clone(),
-            sent.clone(),
-            window.clone(),
-        );
+        let thread = capture::spawn(capture, link.clone(), want_keyframe.clone(), stop.clone());
         Ok(Self {
             name,
             want_keyframe,

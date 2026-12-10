@@ -71,6 +71,9 @@ pub struct ViewerStats {
     /// Keyframes asked for since the session started: one each time video
     /// was lost.
     pub keyframes_asked: u64,
+    /// Lost pieces of video rebuilt from parity since the session started:
+    /// each one is a keyframe not needed.
+    pub rebuilt: u64,
     /// The host's own numbers, once it has sent them.
     pub host: Option<HostStats>,
 }
@@ -96,6 +99,12 @@ impl ViewerStats {
             bitrate(self.received_bits_per_second),
             milliseconds(self.round_trip),
         );
+        if self.keyframes_asked > 0 || self.rebuilt > 0 {
+            line += &format!(
+                ", lost video {} times, repaired {}",
+                self.keyframes_asked, self.rebuilt
+            );
+        }
         if let Some(host) = &self.host {
             line += &format!(
                 "; host {:.1} fps, encode {}",
@@ -146,6 +155,7 @@ impl ViewerStats {
             ),
             ("Round trip", milliseconds(self.round_trip)),
             ("Keyframes asked", self.keyframes_asked.to_string()),
+            ("Losses repaired", self.rebuilt.to_string()),
         ];
         if let Some(host) = host {
             rows.push(("Encoder", host.encoder.clone()));
@@ -190,6 +200,7 @@ mod tests {
             received_bits_per_second: 14_230_000,
             round_trip: Duration::from_micros(420),
             keyframes_asked: 2,
+            rebuilt: 5,
             host,
         }
     }
@@ -270,7 +281,7 @@ mod tests {
     fn the_log_line_adds_the_host_side_when_there_is_one() {
         assert_eq!(
             viewer(None).log_line(),
-            "2560x1440: 59.8 fps, decode 1.8 ms, 14.2 Mbit/s, round trip 0.4 ms"
+            "2560x1440: 59.8 fps, decode 1.8 ms, 14.2 Mbit/s, round trip 0.4 ms, lost video 2 times, repaired 5"
         );
         let host = HostStats {
             fps: 60.0,

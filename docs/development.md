@@ -44,6 +44,7 @@ cargo test --workspace --locked
 
 - `PERISCOPE_HOME`: the data folder (identity, pairings, recent hosts) instead of the usual one.
 - `PERISCOPE_CHECK_UPDATES`: development builds look for updates only with this set. Only `cargo xtask dist` makes a release build (it sets `PERISCOPE_DIST` at build time); a plain `cargo build --release` is a development build too.
+- `PERISCOPE_LOSE_VIDEO`: the viewer drops this percentage of video datagrams on purpose, in short bursts, to see how the video copes with a poor network. The stats overlay's "Keyframes asked" and "Losses repaired" show what happened.
 - `PERISCOPE_FAKE_VERSION`: pretend to be another version, such as `0.0.1`, to try updates.
 - `PERISCOPE_DEMO`: with `PERISCOPE_HOME` set too, the viewer's list shows made-up hosts instead of the network. It writes them into that folder. The README's screenshot is taken this way. `PERISCOPE_DEMO=service` also shows the warning about a host service that is not running, and `PERISCOPE_DEMO=permissions` the one about a host without Accessibility.
 

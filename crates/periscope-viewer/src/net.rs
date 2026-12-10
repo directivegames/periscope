@@ -533,6 +533,7 @@ impl Session {
                 let mut last_datagram = Instant::now();
                 // The newest keyframe given to the decoder.
                 let mut last_keyframe: Option<u32> = None;
+                let mut lose = Loss::from_env();
                 let mut tick = tokio::time::interval(TICK);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
@@ -541,6 +542,9 @@ impl Session {
                             let Ok(datagram) = datagram else { break };
                             last_datagram = Instant::now();
                             collected.lock().unwrap().received += datagram.len() as u64;
+                            if lose.drop_this() {
+                                continue;
+                            }
                             let pushed = match reassembler.push(&datagram) {
                                 Ok(pushed) => pushed,
                                 Err(err) => {
@@ -550,6 +554,9 @@ impl Session {
                             };
                             if pushed.request_keyframe {
                                 ask(&mut asker);
+                            }
+                            if pushed.rebuilt {
+                                collected.lock().unwrap().rebuilt += 1;
                             }
                             let Some(frame) = pushed.frame else { continue };
                             let (id, keyframe) = (frame.id, frame.keyframe);
@@ -708,6 +715,7 @@ struct Collected {
     /// Bytes of video datagrams received.
     received: u64,
     keyframes_asked: u64,
+    rebuilt: u64,
     decoder: String,
     size: (u32, u32),
     host: Option<HostStats>,
@@ -742,8 +750,57 @@ impl Collected {
             received_bits_per_second: received.bits_per_second,
             round_trip,
             keyframes_asked: self.keyframes_asked,
+            rebuilt: self.rebuilt,
             host: self.host.clone(),
         }
+    }
+}
+
+/// Drops video datagrams on purpose, to see how the video copes with a
+/// network that loses them: `PERISCOPE_LOSE_VIDEO=2` drops 2 in 100, in
+/// bursts of one to four, as Wi-Fi tends to.
+struct Loss {
+    /// Out of 2^32, the chance that a burst starts at a datagram.
+    chance: u64,
+    burst: u32,
+    state: u64,
+}
+
+impl Loss {
+    fn from_env() -> Self {
+        let percent: f64 = std::env::var("PERISCOPE_LOSE_VIDEO")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0);
+        if percent > 0.0 {
+            warn!("Dropping {percent}% of video datagrams on purpose (PERISCOPE_LOSE_VIDEO)");
+        }
+        // Bursts average 2.5 datagrams.
+        let chance = (percent / 100.0 / 2.5 * u32::MAX as f64).clamp(0.0, u32::MAX as f64);
+        Self {
+            chance: chance as u64,
+            burst: 0,
+            state: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    fn drop_this(&mut self) -> bool {
+        if self.chance == 0 {
+            return false;
+        }
+        if self.burst > 0 {
+            self.burst -= 1;
+            return true;
+        }
+        // xorshift: plenty for a test, and no dependency.
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        if (self.state & 0xFFFF_FFFF) < self.chance {
+            self.burst = (self.state >> 32) as u32 % 4;
+            return true;
+        }
+        false
     }
 }
 

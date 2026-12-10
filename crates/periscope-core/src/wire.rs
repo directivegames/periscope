@@ -160,6 +160,10 @@ pub enum ControlMessage {
 /// The first host version that takes [`ControlMessage::WindowSize`].
 pub const WINDOW_SIZE_SINCE: (u64, u64, u64) = (0, 7, 0);
 
+/// The first viewer version that understands parity datagrams (see
+/// [`crate::video`]). Older viewers would take them for chunks of video.
+pub const PARITY_SINCE: (u64, u64, u64) = (0, 8, 0);
+
 /// Whether `version` (such as `0.7.0`, or `0.7.0-dev`) is `min` or later.
 /// A version that does not read as one is not.
 pub fn version_at_least(version: &str, min: (u64, u64, u64)) -> bool {
