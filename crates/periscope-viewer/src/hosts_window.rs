@@ -24,7 +24,7 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::theme::{Theme, ThemeMode, ThemeRegistry};
+
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
@@ -39,7 +39,8 @@ use periscope_core::trust::TrustStore;
 
 use crate::discover::{self, Change};
 use crate::service::{self, Outcome};
-use crate::update::{self, State as UpdateState};
+use dg_ui::theme::Appearance;
+use dg_ui::update::{CheckForUpdates, Restart, UpdateStatus};
 
 /// Sends the pair dialog's code; false while the code is not six digits.
 type Submit = dyn Fn(&mut Window, &mut App) -> bool;
@@ -58,19 +59,6 @@ pub const CONNECTED: &str = "Connected to ";
 /// rate, bitrate and round trip, for its host's card.
 pub const STATS: &str = "Stats: ";
 
-/// The dark theme: GitHub Dark, the same colours as grit's.
-const THEMES: &str = include_str!("../resources/themes.json");
-const DARK_THEME: &str = "GitHub Dark";
-
-/// Makes GitHub Dark the dark theme.
-fn load_dark_theme(cx: &mut App) {
-    // The file ships inside periscope; a test checks that it parses.
-    let _ = ThemeRegistry::global_mut(cx).load_themes_from_str(THEMES);
-    if let Some(dark) = ThemeRegistry::global(cx).themes().get(DARK_THEME).cloned() {
-        Theme::global_mut(cx).dark_theme = dark;
-    }
-}
-
 actions!(periscope, [Quit]);
 
 /// The app menu, with Quit on Command+Q. Without it, Command+Q does
@@ -82,7 +70,11 @@ fn add_menu(cx: &mut App) {
     }
     cx.set_menus([Menu {
         name: "Periscope".into(),
-        items: vec![MenuItem::action("Quit Periscope", Quit)],
+        items: vec![
+            MenuItem::action("Check for Updates…", CheckForUpdates),
+            MenuItem::separator(),
+            MenuItem::action("Quit Periscope", Quit),
+        ],
         disabled: false,
     }]);
 }
@@ -93,7 +85,7 @@ pub fn run(dir: PathBuf, name: String, fingerprint: String) {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            load_dark_theme(cx);
+            dg_ui::theme::register(cx);
             add_menu(cx);
             let bounds = Bounds::centered(None, size(px(1000.), px(720.)), cx);
             let options = WindowOptions {
@@ -108,7 +100,7 @@ pub fn run(dir: PathBuf, name: String, fingerprint: String) {
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| HostsWindow::new(dir, name, fingerprint, window, cx))
             })
-            .expect("could not open the periscope window");
+            .detach_and_log_err(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -151,17 +143,6 @@ impl ThemeChoice {
             Self::System => Self::Light,
             Self::Light => Self::Dark,
             Self::Dark => Self::System,
-        }
-    }
-
-    fn mode(self, window: &Window) -> ThemeMode {
-        match self {
-            Self::Light => ThemeMode::Light,
-            Self::Dark => ThemeMode::Dark,
-            Self::System => match window.appearance() {
-                WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
-                _ => ThemeMode::Light,
-            },
         }
     }
 
@@ -278,10 +259,8 @@ struct HostsWindow {
     permissions: Option<Permissions>,
     /// The session Disconnect was clicked for, until the host ends it.
     ending: Option<u64>,
-    /// What the footer says about updates.
-    update: UpdateState,
-    /// A check or download. Dropping it stops listening for the answer.
-    _update_task: Option<Task<()>>,
+    /// The version and the update offer, in the footer.
+    update: Entity<UpdateStatus>,
     host_service: HostService,
     /// The mDNS search. Dropping it stops it.
     mdns: Option<discover::Watch>,
@@ -347,6 +326,16 @@ impl HostsWindow {
             }
         })];
 
+        // Restart to update asks first when that would close sessions.
+        let me_view = cx.entity().downgrade();
+        let update = cx.new(|cx| {
+            UpdateStatus::new(&crate::update::SPEC, "Periscope", cx).on_restart(
+                move |restart, window, cx| {
+                    let _ =
+                        me_view.update(cx, |this, cx| this.restart_to_update(restart, window, cx));
+                },
+            )
+        });
         let theme =
             ThemeChoice::parse(&std::fs::read_to_string(dir.join("theme.txt")).unwrap_or_default());
         let mut this = Self {
@@ -367,8 +356,7 @@ impl HostsWindow {
             local: None,
             permissions: None,
             ending: None,
-            update: UpdateState::Idle,
-            _update_task: None,
+            update,
             host_service: HostService {
                 offered: demo_hosts.is_none() && service::offered(),
                 agent: None,
@@ -391,9 +379,6 @@ impl HostsWindow {
         }));
         this._subscriptions = subscriptions;
         this.apply_theme(window, cx);
-        if crate::update::SPEC.checks_enabled() {
-            this.check_for_updates(false, cx);
-        }
         match demo_hosts {
             Some(hosts) => {
                 this.seen = hosts;
@@ -635,7 +620,12 @@ impl HostsWindow {
     }
 
     fn apply_theme(&self, window: &mut Window, cx: &mut Context<Self>) {
-        Theme::change(self.theme.mode(window), Some(window), cx);
+        let appearance = match self.theme {
+            ThemeChoice::System => Appearance::System,
+            ThemeChoice::Light => Appearance::Light,
+            ThemeChoice::Dark => Appearance::Dark,
+        };
+        dg_ui::theme::apply(appearance, None, None, window, cx);
         cx.notify();
     }
 
@@ -845,88 +835,23 @@ impl HostsWindow {
         });
     }
 
-    /// Asks GitHub for a newer release. `asked`: the user clicked Check for
-    /// updates, so the footer says what it found even if there is nothing.
-    fn check_for_updates(&mut self, asked: bool, cx: &mut Context<Self>) {
-        if asked {
-            self.update = UpdateState::Checking;
-        }
-        let task = cx.background_spawn(async move { update::check(asked) });
-        self._update_task = Some(cx.spawn(async move |this, cx| {
-            let found = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.update = found;
-                cx.notify();
-            });
-        }));
-        cx.notify();
-    }
-
-    /// Downloads the offered release on a thread of its own, showing how far
-    /// it got.
-    fn download_update(&mut self, cx: &mut Context<Self>) {
-        let UpdateState::Available(release) = &self.update else {
-            return;
-        };
-        let release = release.clone();
-        let version = release.version.to_string();
-        self.update = UpdateState::Downloading {
-            version: version.clone(),
-            done: 0,
-            total: release.asset.size,
-        };
-        let (tx, mut rx) = unbounded::<Result<(u64, u64), Option<String>>>();
-        std::thread::spawn(move || {
-            let progress = tx.clone();
-            let result = update::download(&release, |done, total| {
-                let _ = progress.unbounded_send(Ok((done, total)));
-            });
-            let _ = tx.unbounded_send(Err(result.err().map(|err| format!("{err:#}"))));
-        });
-        self._update_task = Some(cx.spawn(async move |this, cx| {
-            while let Some(message) = rx.next().await {
-                let alive = this.update(cx, |this, cx| {
-                    this.update = match message {
-                        Ok((done, total)) => UpdateState::Downloading {
-                            version: version.clone(),
-                            done,
-                            total,
-                        },
-                        Err(None) => UpdateState::Ready(version.clone()),
-                        Err(Some(err)) => UpdateState::Failed {
-                            text: format!("Could not update to Periscope {version}: {err}"),
-                            page: Some(format!(
-                                "https://github.com/{}/releases/latest",
-                                crate::update::SPEC.repo
-                            )),
-                        },
-                    };
-                    cx.notify();
-                });
-                if alive.is_err() {
-                    return;
-                }
-            }
-        }));
-        cx.notify();
-    }
-
-    /// Installs the downloaded release and starts it, after asking when
-    /// that would end sessions: the setup closes them.
-    fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Restart to update: installs the downloaded release and starts it,
+    /// after asking when that would end sessions: the setup closes them.
+    fn restart_to_update(&mut self, restart: Restart, window: &mut Window, cx: &mut Context<Self>) {
         let open = self.sessions.len();
         if open == 0 {
-            self.restart_now(cx);
+            restart.now(&dg_update::Setup::default(), &[], cx);
             return;
         }
-        let this = cx.entity().downgrade();
         let body: SharedString = if open == 1 {
             "Updating closes the session that is open.".into()
         } else {
             format!("Updating closes the {open} sessions that are open.").into()
         };
+        // The dialog is drawn again and again; the first OK takes it.
+        let restart = std::rc::Rc::new(std::cell::RefCell::new(Some(restart)));
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let this = this.clone();
+            let restart = restart.clone();
             alert
                 .title("Restart to update?")
                 .description(body.clone())
@@ -946,117 +871,13 @@ impl HostsWindow {
                                 .primary()
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
-                                    let _ = this.update(cx, |this, cx| this.restart_now(cx));
+                                    if let Some(restart) = restart.borrow_mut().take() {
+                                        restart.now(&dg_update::Setup::default(), &[], cx);
+                                    }
                                 }),
                         ),
                 )
         });
-    }
-
-    fn restart_now(&mut self, cx: &mut Context<Self>) {
-        let UpdateState::Ready(version) = &self.update else {
-            return;
-        };
-        match update::restart(version) {
-            Ok(()) => cx.quit(),
-            Err(err) => {
-                self.update = UpdateState::Failed {
-                    text: format!("Could not install Periscope {version}: {err:#}"),
-                    page: None,
-                };
-                cx.notify();
-            }
-        }
-    }
-
-    /// The footer's right side: what it says about updates, and its buttons.
-    fn update_footer(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let text = |text: String| div().min_w_0().truncate().child(text).into_any_element();
-        let check = |label: &'static str, cx: &mut Context<Self>| {
-            Button::new("check-updates")
-                .label(label)
-                .ghost()
-                .xsmall()
-                .flex_none()
-                .loading(matches!(self.update, UpdateState::Checking))
-                .disabled(matches!(self.update, UpdateState::Checking))
-                .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(true, cx)))
-                .into_any_element()
-        };
-        let page = |url: String| {
-            Button::new("release-page")
-                .label("Release page")
-                .ghost()
-                .xsmall()
-                .flex_none()
-                .on_click(move |_, _, cx| cx.open_url(&url))
-                .into_any_element()
-        };
-        let version = env!("CARGO_PKG_VERSION");
-        match &self.update {
-            UpdateState::Idle => vec![
-                text(format!("Periscope {version}")),
-                check("Check for updates", cx),
-            ],
-            UpdateState::Checking => vec![
-                text("Checking for updates…".into()),
-                check("Check for updates", cx),
-            ],
-            UpdateState::Latest => vec![
-                text(format!("Periscope {version} is the latest version.")),
-                check("Check for updates", cx),
-            ],
-            UpdateState::Available(release) => vec![
-                text(format!("Periscope {} is available", release.version)),
-                Button::new("update")
-                    .label("Update")
-                    .primary()
-                    .xsmall()
-                    .flex_none()
-                    .on_click(cx.listener(|this, _, _, cx| this.download_update(cx)))
-                    .into_any_element(),
-            ],
-            UpdateState::Elsewhere(release) => vec![
-                text(format!("Periscope {} is out", release.version)),
-                page(release.page_url.clone()),
-            ],
-            UpdateState::Downloading {
-                version,
-                done,
-                total,
-            } => {
-                let percent = (done * 100).checked_div(*total).unwrap_or(0).min(100);
-                vec![text(format!("Downloading Periscope {version}… {percent}%"))]
-            }
-            UpdateState::Ready(version) => vec![
-                text(format!("Periscope {version} is ready")),
-                Button::new("restart-to-update")
-                    .label("Restart to update")
-                    .primary()
-                    .xsmall()
-                    .flex_none()
-                    .on_click(cx.listener(|this, _, window, cx| this.restart_to_update(window, cx)))
-                    .into_any_element(),
-            ],
-            UpdateState::Failed {
-                text: failed,
-                page: url,
-            } => {
-                let mut row = vec![
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(cx.theme().danger)
-                        .child(failed.clone())
-                        .into_any_element(),
-                ];
-                if let Some(url) = url {
-                    row.push(page(url.clone()));
-                }
-                row.push(check("Check again", cx));
-                row
-            }
-        }
     }
 
     /// Reads what the host service's launchd file says, on a thread of its
@@ -1847,7 +1668,7 @@ impl Render for HostsWindow {
                     .min_w_0()
                     .justify_end()
                     .gap_3()
-                    .children(self.update_footer(cx)),
+                    .child(self.update.clone()),
             );
 
         let _ = window;
@@ -2147,8 +1968,7 @@ fn empty_note(text: &'static str, theme: &gpui_kit::component::Theme) -> AnyElem
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's glob brings a `test` attribute of its own.
-    use super::{DARK_THEME, THEMES, ThemeChoice, each_line, last_line};
-    use gpui_kit::component::theme::{ThemeMode, ThemeSet};
+    use super::{ThemeChoice, each_line, last_line};
 
     #[test]
     fn only_the_last_line_of_errors_that_is_not_blank_is_kept() {
@@ -2168,13 +1988,6 @@ mod tests {
             lines.push(line.to_string())
         });
         assert_eq!(lines, ["bad \u{fffd} byte", "Connected to office", "last"]);
-    }
-
-    #[test]
-    fn the_dark_theme_parses_and_is_dark() {
-        let set: ThemeSet = serde_json::from_str(THEMES).unwrap();
-        let dark = set.themes.iter().find(|t| t.name == DARK_THEME).unwrap();
-        assert_eq!(dark.mode, ThemeMode::Dark);
     }
 
     #[test]

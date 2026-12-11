@@ -40,7 +40,7 @@ In a session:
 
 ## Updates
 
-Installed copies update themselves from GitHub releases. The service installs a new version within 6 hours, when no viewer is connected. The viewer looks when it opens, or when you click **Check for updates**. **Update** downloads the new version, and **Restart to update** installs it and opens Periscope again. On Windows that asks for administrator rights.
+Installed copies update themselves from GitHub releases. The service installs a new version within 6 hours, when no viewer is connected. The viewer looks when it opens, every 6 hours while it is open, or when you click **Check for updates**. **Update** downloads the new version, and **Restart to update** installs it and opens Periscope again. On Windows that asks for administrator rights.
 
 ## Limits
 
