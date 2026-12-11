@@ -95,9 +95,9 @@ jobs:
           rustc --version
       - name: Check the tag matches the version
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: directivegames/dg-app-kit/.github/actions/check-version@f204267d0219ee2562abec1734c266ff765964d5 # dg-app-kit release-actions
+        uses: directivegames/dg-app-kit/.github/actions/check-version@5db642cd7d27369acfe5c32e90a7433f09e6bd0a # dg-app-kit release-actions
       - name: Inno Setup
-        uses: directivegames/dg-app-kit/.github/actions/inno-setup@f204267d0219ee2562abec1734c266ff765964d5 # dg-app-kit release-actions
+        uses: directivegames/dg-app-kit/.github/actions/inno-setup@5db642cd7d27369acfe5c32e90a7433f09e6bd0a # dg-app-kit release-actions
         with:
           version: 6.7.1
       - name: NASM
@@ -232,7 +232,7 @@ jobs:
           rustc --version
       - name: Check the tag matches the version
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: directivegames/dg-app-kit/.github/actions/check-version@f204267d0219ee2562abec1734c266ff765964d5 # dg-app-kit release-actions
+        uses: directivegames/dg-app-kit/.github/actions/check-version@5db642cd7d27369acfe5c32e90a7433f09e6bd0a # dg-app-kit release-actions
       - name: Check the tagged commit is on main
         # Before anything is signed for it.
         if: startsWith(github.ref, 'refs/tags/v')
@@ -248,7 +248,7 @@ jobs:
         # team, so every release keeps the user's permissions. Only tags
         # and main: other runs could sign code that is not on main.
         if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
-        uses: directivegames/dg-app-kit/.github/actions/apple-signing@f204267d0219ee2562abec1734c266ff765964d5 # dg-app-kit release-actions
+        uses: directivegames/dg-app-kit/.github/actions/apple-signing@5db642cd7d27369acfe5c32e90a7433f09e6bd0a # dg-app-kit release-actions
         with:
           certificate: ${{ secrets.APPLE_CERTIFICATE }}
           certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -392,7 +392,7 @@ jobs:
           merge-multiple: true
       - name: Publish the release
         # SHA256SUMS.txt, the notes from CHANGELOG.md and the downloads below.
-        uses: directivegames/dg-app-kit/.github/actions/publish-release@f204267d0219ee2562abec1734c266ff765964d5 # dg-app-kit release-actions
+        uses: directivegames/dg-app-kit/.github/actions/publish-release@5db642cd7d27369acfe5c32e90a7433f09e6bd0a # dg-app-kit release-actions
         with:
           title: periscope
           downloads: |
