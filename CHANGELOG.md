@@ -2,7 +2,7 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
-## Unreleased
+## 0.8.1 (2026-12-11)
 
 - Updates and packaging come from dg-app-kit, the crates periscope now shares with grit and model-viewer. Updates work as before.
 
