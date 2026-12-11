@@ -199,7 +199,7 @@ fn main() {
             println!("periscope {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some("--update") => periscope_update::update_cli("periscope"),
+        Some("--update") => dg_update::update_cli(&update::SPEC).map_err(anyhow::Error::from),
         _ => run(),
     };
     if let Err(err) = result {

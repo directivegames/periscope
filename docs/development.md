@@ -58,7 +58,7 @@ $env:PERISCOPE_HOME = "$env:TEMP\periscope-demo"; $env:PERISCOPE_DEMO = "1"; car
 
 ## Installers
 
-`cargo xtask dist` builds the installer for this platform in `target/dist`: a setup program on Windows, which needs [Inno Setup 6](https://jrsoftware.org/isinfo.php), and a disk image on macOS. The Inno Setup script and the app bundle files are in `platform/`.
+`cargo xtask dist` builds the installer for this platform in `target/dist`: a setup program on Windows, which needs [Inno Setup 6](https://jrsoftware.org/isinfo.php), and a disk image on macOS. The Inno Setup script and the app bundle files are in `platform/`. The packaging and the updater come from [dg-app-kit](https://github.com/directivegames/dg-app-kit) (`dg-dist`, `dg-update`), shared with grit and model-viewer; `app-spec.rs` holds periscope's release names. Its README says how to try a change to the kit here before it is published.
 
 ## Releases
 

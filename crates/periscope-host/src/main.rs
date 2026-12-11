@@ -176,7 +176,7 @@ fn main() {
             println!("periscope-host {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some("--update") => periscope_update::update_cli("periscope-host"),
+        Some("--update") => dg_update::update_cli(&update::SPEC).map_err(anyhow::Error::from),
         _ => tokio::runtime::Runtime::new()
             .context("could not start the async runtime")
             .and_then(|runtime| runtime.block_on(run())),
@@ -306,7 +306,7 @@ async fn run() -> anyhow::Result<()> {
     } else if options.service_helper {
         update::watch(true, dir.join("updates"))
     } else {
-        update::watch(false, periscope_update::user_downloads())
+        update::watch(false, dg_update::user_downloads())
     };
 
     loop {

@@ -1612,6 +1612,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "dg-dist"
+version = "0.1.0"
+dependencies = [
+ "dg-update",
+ "serde_json",
+]
+
+[[package]]
+name = "dg-update"
+version = "0.1.0"
+dependencies = [
+ "dunce",
+ "semver",
+ "serde_json",
+ "sha2 0.11.3",
+ "ureq",
+ "windows-registry 0.6.1",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5936,6 +5956,7 @@ version = "0.8.0"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
+ "dg-update",
  "dispatch2",
  "enigo",
  "libc",
@@ -5952,7 +5973,6 @@ dependencies = [
  "openh264",
  "periscope-clipboard",
  "periscope-core",
- "periscope-update",
  "quinn",
  "rustls",
  "tokio",
@@ -5963,24 +5983,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "periscope-update"
-version = "0.8.0"
-dependencies = [
- "anyhow",
- "dunce",
- "semver",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "ureq",
-]
-
-[[package]]
 name = "periscope-viewer"
 version = "0.8.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
+ "dg-update",
  "futures",
  "gpui-kit",
  "image",
@@ -5989,7 +5997,6 @@ dependencies = [
  "openh264",
  "periscope-clipboard",
  "periscope-core",
- "periscope-update",
  "pollster 0.4.0",
  "quinn",
  "rustls",
@@ -10123,6 +10130,10 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 [[package]]
 name = "xtask"
 version = "0.8.0"
+dependencies = [
+ "dg-dist",
+ "dg-update",
+]
 
 [[package]]
 name = "xxhash-rust"

@@ -2,6 +2,10 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## Unreleased
+
+- Updates and packaging come from dg-app-kit, the crates periscope now shares with grit and model-viewer. Updates work as before.
+
 ## 0.8.0 (2026-12-10)
 
 - Video copes with a poor network, such as Wi-Fi. The host adds a little repair data to each frame, so the viewer rebuilds a lost piece instead of waiting for a whole new picture. With 2 in 100 packets lost, video went from 6–18 to 43–48 frames per second. This costs about 12% more bitrate, and needs 0.8.0 on both computers.

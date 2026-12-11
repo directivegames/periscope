@@ -4,4 +4,9 @@ description = "Packaging commands: cargo xtask dist"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish = false
+
+[dependencies]
+dg-dist.workspace = true
+dg-update.workspace = true

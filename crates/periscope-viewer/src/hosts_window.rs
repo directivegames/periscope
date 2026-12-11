@@ -391,7 +391,7 @@ impl HostsWindow {
         }));
         this._subscriptions = subscriptions;
         this.apply_theme(window, cx);
-        if periscope_update::checks_enabled() {
+        if crate::update::SPEC.checks_enabled() {
             this.check_for_updates(false, cx);
         }
         match demo_hosts {
@@ -897,7 +897,7 @@ impl HostsWindow {
                             text: format!("Could not update to Periscope {version}: {err}"),
                             page: Some(format!(
                                 "https://github.com/{}/releases/latest",
-                                periscope_update::repo()
+                                crate::update::SPEC.repo
                             )),
                         },
                     };

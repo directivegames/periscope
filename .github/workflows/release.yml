@@ -48,7 +48,7 @@ on:
       - platform/**
       - xtask/**
       - assets/icon/**
-      - crates/periscope-update/**
+      - app-spec.rs
       - crates/periscope-host/src/service/**
       - crates/periscope-host/src/update.rs
       - crates/periscope-viewer/src/update.rs
@@ -66,7 +66,7 @@ on:
       - platform/**
       - xtask/**
       - assets/icon/**
-      - crates/periscope-update/**
+      - app-spec.rs
       - crates/periscope-host/src/service/**
       - crates/periscope-host/src/update.rs
       - crates/periscope-viewer/src/update.rs

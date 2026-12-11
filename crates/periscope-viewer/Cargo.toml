@@ -4,6 +4,7 @@ description = "Runs on the machine you sit at: finds hosts, shows their screen a
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "periscope"
@@ -19,7 +20,7 @@ mdns-sd.workspace = true
 openh264.workspace = true
 periscope-clipboard.workspace = true
 periscope-core.workspace = true
-periscope-update.workspace = true
+dg-update.workspace = true
 pollster.workspace = true
 quinn.workspace = true
 rustls.workspace = true

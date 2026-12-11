@@ -9,8 +9,11 @@
 use std::sync::Mutex;
 
 use anyhow::Context;
-use periscope_update::install::{self, Staged};
-use periscope_update::{Release, check_now, current_version};
+use dg_update::{Release, Setup, Staged};
+
+/// Periscope as the updater knows it (`app-spec.rs`, shared with the host
+/// and `cargo xtask dist`).
+pub const SPEC: dg_update::AppSpec = include!("../../../app-spec.rs");
 
 /// The checked download that [`restart`] installs, with its checksum, which
 /// is checked again then.
@@ -46,8 +49,8 @@ pub enum State {
 /// Asks GitHub. When the user did not ask, no newer release and a failed
 /// check both stay quiet: no network is normal.
 pub fn check(asked: bool) -> State {
-    match check_now(&current_version()) {
-        Ok(Some(release)) if install::locate().is_ok() => State::Available(release),
+    match dg_update::check(&SPEC) {
+        Ok(Some(release)) if dg_update::locate(&SPEC).is_ok() => State::Available(release),
         Ok(Some(release)) => State::Elsewhere(release),
         Ok(None) if asked => State::Latest,
         Err(err) if asked => State::Failed {
@@ -61,36 +64,42 @@ pub fn check(asked: bool) -> State {
 /// Downloads `release` and gets it ready for [`restart`]. `progress` gets
 /// the bytes so far and the total.
 pub fn download(release: &Release, progress: impl FnMut(u64, u64)) -> anyhow::Result<()> {
-    let target = install::locate()?;
-    let downloads = periscope_update::user_downloads();
-    install::cleanup(&target, &downloads);
-    let staged = periscope_update::download(release, &target, &downloads, progress)?;
+    let target = dg_update::locate(&SPEC)?;
+    let downloads = dg_update::user_downloads();
+    dg_update::cleanup(&SPEC, &target, &downloads);
+    let staged = dg_update::download(&SPEC, release, &target, &downloads, progress)?;
     *STAGED.lock().unwrap_or_else(|e| e.into_inner()) = Some(staged);
     Ok(())
 }
 
 /// Installs the downloaded `version` and starts it. The caller then quits.
 pub fn restart(version: &str) -> anyhow::Result<()> {
-    let target = install::locate()?;
+    let target = dg_update::locate(&SPEC)?;
     let staged = STAGED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
         .filter(|s| s.version == version)
         .with_context(|| format!("Periscope {version} has not been downloaded"))?;
-    install::relaunch(&target, &staged)
+    Ok(dg_update::relaunch(
+        &SPEC,
+        &target,
+        &staged,
+        &Setup::default(),
+        &[],
+    )?)
 }
 
 /// For a session started from the command line: says so if there is a newer
 /// release, on a thread of its own.
 pub fn mention() {
-    if !periscope_update::checks_enabled() {
+    if !SPEC.checks_enabled() {
         return;
     }
     let _ = std::thread::Builder::new()
         .name("updates".into())
         .spawn(|| {
-            if let Ok(Some(release)) = check_now(&current_version()) {
+            if let Ok(Some(release)) = dg_update::check(&SPEC) {
                 println!(
                     "periscope {} is out. `periscope --update` installs it.",
                     release.version

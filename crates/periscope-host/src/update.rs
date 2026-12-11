@@ -10,9 +10,12 @@
 
 use std::path::{Path, PathBuf};
 
-use periscope_update::install::{self, Install, Show, Staged};
-use periscope_update::{RECHECK, check_now, current_version};
+use dg_update::{Install, Setup, Show, Staged};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+/// Periscope as the updater knows it (`app-spec.rs`, shared with the
+/// viewer and `cargo xtask dist`).
+pub const SPEC: dg_update::AppSpec = include!("../../../app-spec.rs");
 
 /// A downloaded and checked installer, waiting for no viewer to be
 /// connected. Its checksum is checked again before it is used.
@@ -27,7 +30,7 @@ pub struct Ready {
 /// saying it is out. `downloads`: where its setup is saved.
 pub fn watch(install: bool, downloads: PathBuf) -> UnboundedReceiver<Ready> {
     let (tx, rx) = unbounded_channel();
-    if periscope_update::checks_enabled() {
+    if SPEC.checks_enabled() {
         let spawned = std::thread::Builder::new()
             .name("updates".into())
             .spawn(move || run(install, &downloads, &tx));
@@ -39,18 +42,18 @@ pub fn watch(install: bool, downloads: PathBuf) -> UnboundedReceiver<Ready> {
 }
 
 fn run(install: bool, downloads: &Path, ready: &UnboundedSender<Ready>) {
-    let target = install::locate();
+    let target = dg_update::locate(&SPEC);
     if install && let Ok(target) = &target {
-        install::cleanup(target, downloads);
+        dg_update::cleanup(&SPEC, target, downloads);
     }
     let mut told = None;
     loop {
-        match check_now(&current_version()) {
+        match dg_update::check(&SPEC) {
             Ok(Some(release)) if told.as_ref() != Some(&release.version) => {
                 let version = release.version.to_string();
                 match (&target, install) {
                     (Ok(target), true) => {
-                        match periscope_update::download(&release, target, downloads, |_, _| {}) {
+                        match dg_update::download(&SPEC, &release, target, downloads, |_, _| {}) {
                             Ok(staged) => {
                                 println!(
                                     "Downloaded periscope {version}. It installs when no viewer is connected."
@@ -86,7 +89,7 @@ fn run(install: bool, downloads: &Path, ready: &UnboundedSender<Ready>) {
             Err(err) if install => eprintln!("could not look for updates: {err:#}"),
             Err(_) => {}
         }
-        std::thread::sleep(RECHECK);
+        std::thread::sleep(SPEC.recheck.unwrap_or(dg_update::DEFAULT_RECHECK));
     }
 }
 
@@ -99,18 +102,22 @@ impl Ready {
     pub async fn install(self) {
         println!("Installing periscope {}...", self.version);
         let version = self.version.clone();
-        let result = tokio::task::spawn_blocking(move || match &self.target {
-            Install::Bundle(bundle) => {
-                install::replace_bundle(bundle, &self.staged)?;
-                println!(
-                    "Installed periscope {}. Quitting so that it starts again.",
-                    self.version
-                );
-                std::process::exit(crate::service::RESTART);
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            // Nothing on screen: on Windows the service runs as SYSTEM.
+            let quiet = Setup {
+                show: Show::Nothing,
+                params: Vec::new(),
+            };
+            match dg_update::install(&SPEC, &self.target, &self.staged, &quiet)? {
+                Some(mut setup) => Ok(setup.wait()?),
+                None => {
+                    println!(
+                        "Installed periscope {}. Quitting so that it starts again.",
+                        self.version
+                    );
+                    std::process::exit(crate::service::RESTART);
+                }
             }
-            Install::Setup(_) => install::start_setup(&self.staged, Show::Nothing)?
-                .wait()
-                .map_err(anyhow::Error::from),
         })
         .await;
         match result {
