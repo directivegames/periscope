@@ -7,6 +7,7 @@ Each release has a section here; the release workflow uses it as the release not
 - The viewer looks for a new version every 6 hours while its list is open, not only when it opens. On macOS the Periscope menu has **Check for Updates…**.
 - The update offer reads the same as in grit and winnow: **What's new** opens the release notes, and a failed update can be tried again.
 - The update offer and the colour themes come from dg-app-kit's dg-ui, shared with grit and winnow.
+- The theme button opens the list of themes that grit has: **Match the system**, then 20 light and dark themes such as GitHub, One Dark Pro, Dracula and Nord. The arrow keys show each one, and Enter keeps it. The choice is kept in `theme.json`; the light, dark or system choice from before is carried over.
 
 ## 0.8.1 (2026-12-11)
 

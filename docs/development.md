@@ -50,7 +50,7 @@ cargo test --workspace --locked
 
 ## Screenshots
 
-For [images/host-list.png](images/host-list.png) and [images/host-list-dark.png](images/host-list-dark.png), open the list with made-up hosts and capture the window as it opens, at about 1000 by 720, scaled to 1200 wide. `theme.txt` in the data folder picks `light` or `dark`:
+For [images/host-list.png](images/host-list.png) and [images/host-list-dark.png](images/host-list-dark.png), open the list with made-up hosts and capture the window as it opens, at about 1000 by 720, scaled to 1200 wide. Pick a light or a dark theme with the palette button; the demo data folder keeps it in `theme.json`:
 
 ```powershell
 $env:PERISCOPE_HOME = "$env:TEMP\periscope-demo"; $env:PERISCOPE_DEMO = "1"; cargo run -p periscope-viewer

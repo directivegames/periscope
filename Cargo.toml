@@ -24,9 +24,9 @@ repository = "https://github.com/directivegames/periscope"
 [workspace.dependencies]
 anyhow = "1.0.105"
 # Updates, packaging and the shared UI, from dg-app-kit.
-dg-dist = "0.2.0"
-dg-ui = "0.2.0"
-dg-update = "0.2.0"
+dg-dist = "0.3.0"
+dg-ui = "0.3.0"
+dg-update = "0.3.0"
 arboard = { version = "3.7.0", default-features = false }
 enigo = "0.6.1"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
