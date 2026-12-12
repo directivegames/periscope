@@ -2,6 +2,10 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## Unreleased
+
+- The viewer's footer is laid out as in grit, model-viewer and winnow: the version and the update offer at the left, then this machine's name, and the theme button at the right, moved there from the header.
+
 ## 0.8.2 (2026-12-12)
 
 - The viewer looks for a new version every 6 hours while its list is open, not only when it opens. On macOS the Periscope menu has **Check for Updates…**.

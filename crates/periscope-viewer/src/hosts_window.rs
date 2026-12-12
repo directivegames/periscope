@@ -39,6 +39,7 @@ use periscope_core::trust::TrustStore;
 
 use crate::discover::{self, Change};
 use crate::service::{self, Outcome};
+use dg_ui::status_bar::StatusBar;
 use dg_ui::theme::Appearance;
 use dg_ui::theme_button::{ThemeButton, ThemeEvent};
 use dg_ui::update::{CheckForUpdates, Restart, UpdateStatus};
@@ -298,7 +299,7 @@ impl HostsWindow {
                 },
             )
         });
-        let themes = cx.new(|cx| ThemeButton::new(window, cx));
+        let themes = cx.new(|cx| ThemeButton::new(window, cx).in_status_bar());
         subscriptions.push(cx.subscribe(&themes, |this, _, event: &ThemeEvent, cx| {
             let ThemeEvent::SaveFailed(err) = event;
             this.error = Some(err.clone());
@@ -1435,7 +1436,6 @@ impl Render for HostsWindow {
                     .text_color(theme.muted_foreground)
                     .child("Looking for hosts on this network"),
             )
-            .child(self.themes.clone())
             .child(
                 Button::new("look-again")
                     .icon(IconName::RefreshCw)
@@ -1581,30 +1581,15 @@ impl Render for HostsWindow {
                 "Not listed? The host may be on another network, or its firewall may block UDP port 47800. Type its address above.",
             ));
 
-        let footer = h_flex()
-            .px_6()
-            .py_2()
-            .gap_4()
-            .justify_between()
-            .border_t_1()
-            .border_color(theme.border)
-            .text_xs()
-            .text_color(theme.muted_foreground)
+        let footer = StatusBar::new(self.update.clone())
             .child(
                 h_flex()
-                    .flex_none()
+                    .min_w_0()
                     .gap_3()
                     .child(self.me.clone())
                     .children(service_button),
             )
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .justify_end()
-                    .gap_3()
-                    .child(self.update.clone()),
-            );
+            .theme(self.themes.clone());
 
         let _ = window;
         v_flex()
