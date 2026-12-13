@@ -2,6 +2,10 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## Unreleased
+
+- After an update on Windows, Periscope can open files and folders reached through links or junctions you made again. The installer is now built with Inno Setup 6.7.4, which no longer passes its "untrusted mount point" protection on to the Periscope it starts.
+
 ## 0.8.4 (2026-12-13)
 
 - The host list can be made larger or smaller with Ctrl (Cmd) and plus or minus, and back to 100% with Ctrl+0, the same as in the other DG apps. The size is kept, and the footer shows it when it is not 100%.
