@@ -2,7 +2,7 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
-## Unreleased
+## 0.8.5 (2026-12-13)
 
 - After an update on Windows, Periscope can open files and folders reached through links or junctions you made again. The installer is now built with Inno Setup 6.7.4, which no longer passes its "untrusted mount point" protection on to the Periscope it starts.
 
