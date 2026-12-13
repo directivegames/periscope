@@ -43,6 +43,7 @@ use dg_ui::status_bar::StatusBar;
 use dg_ui::theme::Appearance;
 use dg_ui::theme_button::{ThemeButton, ThemeEvent};
 use dg_ui::update::{CheckForUpdates, Restart, UpdateStatus};
+use dg_ui::zoom::upx;
 
 /// Sends the pair dialog's code; false while the code is not six digits.
 type Submit = dyn Fn(&mut Window, &mut App) -> bool;
@@ -101,6 +102,8 @@ pub fn run(dir: PathBuf, name: String, fingerprint: String) {
                 },
                 cx,
             );
+            // The UI size: Ctrl (Cmd) with plus, minus and zero.
+            dg_ui::zoom::init(dir.join(dg_ui::zoom::FILE), || None, cx);
             add_menu(cx);
             let bounds = Bounds::centered(None, size(px(1000.), px(720.)), cx);
             let options = WindowOptions {
@@ -730,7 +733,7 @@ impl HostsWindow {
             let on_close = closed.clone();
             dialog
                 .title(title.clone())
-                .w(px(440.))
+                .w(upx(440.))
                 // Escape or a click beside the dialog.
                 .on_close(move |_, _, cx| on_close(cx))
                 .child(
@@ -1511,7 +1514,7 @@ impl Render for HostsWindow {
 
         let body = v_flex()
             .w_full()
-            .max_w(px(1100.))
+            .max_w(upx(1100.))
             .mx_auto()
             .px_6()
             .py_5()
@@ -1822,7 +1825,7 @@ fn subtitle(entry: &Entry) -> String {
 
 fn card(theme: &gpui_kit::component::Theme) -> Div {
     v_flex()
-        .w(px(330.))
+        .w(upx(330.))
         .p_4()
         .gap_3()
         .rounded_lg()
@@ -1838,7 +1841,7 @@ fn os_icon(os: Option<&str>, theme: &gpui_kit::component::Theme) -> impl IntoEle
         IconName::Monitor
     };
     div()
-        .size(px(40.))
+        .size(upx(40.))
         .flex_none()
         .flex()
         .items_center()

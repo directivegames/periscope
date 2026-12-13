@@ -2,6 +2,10 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## Unreleased
+
+- The host list can be made larger or smaller with Ctrl (Cmd) and plus or minus, and back to 100% with Ctrl+0, the same as in the other DG apps. The size is kept, and the footer shows it when it is not 100%.
+
 ## 0.8.3 (2026-12-12)
 
 - The viewer's footer is laid out as in grit, model-viewer and winnow: the version and the update offer at the left, then this machine's name, and the theme button at the right, moved there from the header.

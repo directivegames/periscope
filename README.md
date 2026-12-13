@@ -24,7 +24,7 @@ The Mac app is signed by Directive Games and notarized by Apple. The Windows bui
 
 On a Mac with the host service, the list also warns when the service is not running, runs another version, or has not started again since an update, and offers to fix it.
 
-The list shows each paired host as online, in use by another viewer, or offline, with its screens, its Periscope version and when you last used it. If the two computers have versions that cannot work together, the host's card says which one to update. **Forget** unpairs a host. The sun and moon button in the header picks a light or dark look, or follows the system. To reach a host that is not listed, such as one on another network, type its address in the search box and press Enter.
+The list shows each paired host as online, in use by another viewer, or offline, with its screens, its Periscope version and when you last used it. If the two computers have versions that cannot work together, the host's card says which one to update. **Forget** unpairs a host. The palette button at the right of the footer picks a theme, or follows the system. Ctrl (Cmd on a Mac) with plus, minus and zero makes the list larger, smaller and 100%; the footer shows the size when it is not 100%, and a click puts it back. To reach a host that is not listed, such as one on another network, type its address in the search box and press Enter.
 
 If this computer runs the host too, the list says when someone is connected to it: their computer's name, address and Periscope version, for how long, and what the host sends them (frame rate, bitrate, encode time and round trip). **Disconnect** ends their session. They can connect again, as they are still paired.
 
