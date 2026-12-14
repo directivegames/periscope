@@ -105,9 +105,15 @@ pub fn run(dir: PathBuf, name: String, fingerprint: String) {
             // The UI size: Ctrl (Cmd) with plus, minus and zero.
             dg_ui::zoom::init(dir.join(dg_ui::zoom::FILE), || None, cx);
             add_menu(cx);
-            let bounds = Bounds::centered(None, size(px(1000.), px(720.)), cx);
+            // Where the list was last time, maximized if it was.
+            let bounds = dg_ui::window::bounds(
+                &dir.join(dg_ui::window::FILE),
+                size(px(1000.), px(720.)),
+                || None,
+                cx,
+            );
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(bounds),
                 window_min_size: Some(size(px(420.), px(360.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Periscope".into()),
@@ -245,6 +251,7 @@ impl HostsWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let me = format!("This viewer: {name}  ·  fingerprint {fingerprint}");
+        dg_ui::window::keep(dir.join(dg_ui::window::FILE), window, cx);
         let search = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Find a host, or type its address (192.168.1.20)")
