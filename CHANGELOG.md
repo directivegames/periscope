@@ -2,7 +2,7 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
-## Unreleased
+## 0.8.6 (2026-12-13)
 
 - The viewer's host list opens where it was last time, at the same size, and maximized if it was, as in the other DG apps. A place on a screen that is gone opens in the middle of the main screen.
 
