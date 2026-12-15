@@ -526,6 +526,18 @@ struct Gfx {
     importer: Option<Importer>,
 }
 
+impl Drop for Gfx {
+    /// Frees the decoder's shared textures and fences while wgpu's device,
+    /// queue and surface are still alive. The fields would go in the order
+    /// they are declared, which frees them last, and on D3D12 that crashed
+    /// the viewer on every close: Windows then took seconds to end it.
+    fn drop(&mut self) {
+        self.importer = None;
+        // The screen may hold a bind group of a shared texture.
+        self.screen = None;
+    }
+}
+
 struct OverlayImage {
     bind_group: wgpu::BindGroup,
     width: u32,
