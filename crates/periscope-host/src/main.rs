@@ -25,6 +25,7 @@ mod gpu;
 mod input;
 mod outbox;
 mod permissions;
+mod program;
 mod screens;
 mod service;
 mod software;
@@ -54,6 +55,14 @@ const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
 /// How often the host reads the screen layout again during a session, so
 /// clicks follow a change of resolution, scale or screens.
 const SCREEN_REFRESH: Duration = Duration::from_secs(2);
+
+/// How long a session waits for a screen to appear, as a display that was
+/// asleep turns on.
+const SCREEN_WAKE: Duration = Duration::from_secs(5);
+
+/// How often the service's host looks, between viewers, whether its program
+/// file was replaced (`program`). One look costs one file lookup.
+const PROGRAM_CHECK: Duration = Duration::from_secs(2);
 
 struct Options {
     port: u16,
@@ -244,8 +253,12 @@ async fn run() -> anyhow::Result<()> {
     )
     .with_context(|| format!("could not listen on UDP port {}", options.port))?;
     // Open the primary screen now, so a broken capture shows at once and
-    // the log says which encoder is used.
-    let screens = screens::list()?;
+    // the log says which encoder is used. With the display asleep there is
+    // no screen yet: the host listens anyway, and wakes it for a viewer.
+    let screens = screens::list().unwrap_or_else(|err| {
+        println!("No screen to open yet, as when the display sleeps: {err:#}");
+        Vec::new()
+    });
     for screen in &screens {
         let r = screen.rect;
         println!(
@@ -262,17 +275,18 @@ async fn run() -> anyhow::Result<()> {
             }
         );
     }
-    let primary = screens[0].clone();
     let mut captures = HashMap::new();
-    captures.insert(
-        primary.info.name.clone(),
-        capture::Capture::open(options.video, &primary)?,
-    );
+    if let Some(primary) = screens.first() {
+        captures.insert(
+            primary.info.name.clone(),
+            capture::Capture::open(options.video, primary)?,
+        );
+    }
     let announcer = announce::Announcer::start(
         &options.name.clone().unwrap_or_else(hostname),
         options.port,
         host.fingerprint,
-        screens.len(),
+        screens.len().max(1),
         options.service_helper,
     )?;
 
@@ -309,12 +323,27 @@ async fn run() -> anyhow::Result<()> {
         update::watch(false, dg_update::user_downloads())
     };
 
+    // The service's host starts again when its program file is replaced,
+    // as the viewer's update does on macOS: one running from a deleted file
+    // cannot capture the screen there.
+    let program = if options.service_helper {
+        program::ProgramFile::current()
+    } else {
+        None
+    };
+    let mut program_check = tokio::time::interval(PROGRAM_CHECK);
+    program_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         // Between viewers, so an update never cuts a session short.
         let incoming = tokio::select! {
             incoming = endpoint.accept() => incoming,
             Some(ready) = updates.recv() => {
                 ready.install().await;
+                continue;
+            }
+            _ = program_check.tick(), if program.is_some() => {
+                restart_if_replaced(program.as_ref());
                 continue;
             }
         };
@@ -344,9 +373,21 @@ async fn run() -> anyhow::Result<()> {
             println!("Starting again to see the permission to send input.");
             std::process::exit(service::RESTART);
         }
+        restart_if_replaced(program.as_ref());
         announcer.set_busy(false);
     }
     Ok(())
+}
+
+/// Quits for the service to start the new program, if this one's file was
+/// replaced since it started (`program`).
+fn restart_if_replaced(program: Option<&program::ProgramFile>) {
+    if program.is_some_and(program::ProgramFile::replaced) {
+        println!(
+            "This program was replaced, as by an update. Quitting so that the new one starts."
+        );
+        std::process::exit(service::RESTART);
+    }
 }
 
 /// The TLS crypto provider. rustls 0.23.48 deprecates its ring provider
@@ -487,8 +528,13 @@ async fn serve(
         },
     );
 
+    // Until the session ends, which drops it. First, as it turns on a
+    // display that sleeps, and then the screens are there to list.
+    let _awake = awake::KeepAwake::start("Periscope: a viewer is connected");
     // Screens may have come or gone since the last viewer.
-    let mut screens = screens::list()?;
+    let mut screens = tokio::task::spawn_blocking(|| screens::list_within(SCREEN_WAKE))
+        .await
+        .context("listing the screens failed")??;
     let welcome = ControlMessage::Welcome {
         screens: screens.iter().map(|s| s.info.clone()).collect(),
         current: 0,
@@ -524,8 +570,6 @@ async fn serve(
     let mut video = Some(Video::start(captures, options, &screens[0], &link).await?);
     let input =
         (!options.view_only).then(|| input::spawn(rect.clone(), host.asked_for_input.clone()));
-    // Until the session ends, which drops it.
-    let _awake = awake::KeepAwake::start("Periscope: a viewer is connected");
     let stop_cursor = Arc::new(AtomicBool::new(false));
     let cursor = cursor::spawn(rect.clone(), out.clone(), stop_cursor.clone());
     let clipboard_folder = if options.clipboard {

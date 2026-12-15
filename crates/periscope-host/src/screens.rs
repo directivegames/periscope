@@ -1,5 +1,7 @@
 //! The host's screens, and where each is on the desktop.
 
+use std::time::{Duration, Instant};
+
 use anyhow::Context;
 use periscope_core::wire::ScreenInfo;
 
@@ -64,6 +66,21 @@ pub fn list() -> anyhow::Result<Vec<Screen>> {
     screens.sort_by_key(|s| (!s.info.primary, s.rect.x, s.rect.y));
     Ok(screens)
 }
+
+/// Like [`list`], but tries again for up to `wait` while no screen is found,
+/// as while a display that was asleep turns on.
+pub fn list_within(wait: Duration) -> anyhow::Result<Vec<Screen>> {
+    let started = Instant::now();
+    loop {
+        match list() {
+            Err(_) if started.elapsed() < wait => std::thread::sleep(LIST_AGAIN),
+            result => return result,
+        }
+    }
+}
+
+/// How often [`list_within`] tries again.
+const LIST_AGAIN: Duration = Duration::from_millis(250);
 
 /// Makes the process see physical pixels on every screen, so the desktop
 /// coordinates of capture, cursor and input agree. Must run before any

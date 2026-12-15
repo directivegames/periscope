@@ -10,21 +10,28 @@ use periscope_core::permissions::{self, Permissions, REFRESH_SECS};
 /// Checks now and every few seconds, and writes the answer into `folder`,
 /// the host's status folder, for as long as the host runs.
 pub fn report(folder: PathBuf) {
-    if imp::check(0).is_none() {
+    let Some(first) = imp::check(crate::unix_now()) else {
         return;
-    }
+    };
+    // The first answer is written here, before the host can quit: a host
+    // that quits while the thread writes leaves the new file behind.
+    write(&folder, &first);
     let _ = std::thread::Builder::new()
         .name("permissions".into())
         .spawn(move || {
             loop {
-                if let Some(checked) = imp::check(crate::unix_now())
-                    && let Err(err) = permissions::write(&folder, &checked)
-                {
-                    eprintln!("could not write the permissions file: {err:#}");
-                }
                 std::thread::sleep(Duration::from_secs(REFRESH_SECS));
+                if let Some(checked) = imp::check(crate::unix_now()) {
+                    write(&folder, &checked);
+                }
             }
         });
+}
+
+fn write(folder: &std::path::Path, checked: &Permissions) {
+    if let Err(err) = permissions::write(folder, checked) {
+        eprintln!("could not write the permissions file: {err:#}");
+    }
 }
 
 #[cfg(target_os = "macos")]
