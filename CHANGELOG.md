@@ -2,6 +2,12 @@
 
 Each release has a section here; the release workflow uses it as the release notes.
 
+## 0.8.7 (2026-12-15)
+
+- Closing a session window on Windows is quick again. The viewer crashed as it closed, and Windows took several seconds to end it.
+- After an update or a new install on a Mac, the host service starts the new copy by itself. Before, the old host kept running and could no longer capture the screen.
+- A Mac host whose display was asleep turns it on when a viewer connects, instead of finding no screen.
+
 ## 0.8.6 (2026-12-13)
 
 - The viewer's host list opens where it was last time, at the same size, and maximized if it was, as in the other DG apps. A place on a screen that is gone opens in the middle of the main screen.
